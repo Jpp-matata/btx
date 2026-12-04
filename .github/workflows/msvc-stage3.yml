@@ -1,0 +1,868 @@
+# Fork-only MSVC run of three MatMul stage-3 unit suites, on btxchain/btx release-0.34.18 at e9efdc52.
+#
+# Not proposed upstream: upstream runs no GitHub-hosted CI (.github/workflows/README.md). Branch
+# ci-msvc-stage3-e9efdc52 is e9efdc52 plus this file. The workflow runs only on a push to that branch,
+# outside btxchain, with a read-only token, and publishes nothing.
+#
+# Jobs
+# - build: cl.exe through the Visual Studio 17 2022 generator (x64, Release), with the CMake options that
+#   contrib/devtools/build-btx-windows.ps1 passes for -BuildTests -WithoutModelNet: vcpkg triplet
+#   x64-windows, manifest features wallet, tests and zeromq. Only the test_btx target is built. The job
+#   stops unless the checkout is e9efdc52 plus this file, and unless CMake records the C++ compiler as
+#   MSVC (cl.exe, not clang-cl).
+# - suite: one job per suite, so each one gets its own time limit:
+#     test_btx --run_test=<suite> --log_level=test_suite --report_level=detailed
+#   matmul_v4_rc_stage3_verifier_air_tests (32 cases), matmul_v4_rc_stage3_coupled_bank_stream_tests (9)
+#   and matmul_v4_rc_air_recurse_tests (20). wide128_tests runs after the last one; on MSVC two of its
+#   cases compile (the others compare against a native __int128). The suites' opt-in environment gates
+#   (BTX_RUN_STAGE3_*, BTX_RC_AIR_RECURSE_*) stay unset, as in a default run.
+# - summary: cases and assertions per suite, exit code and time, the compiler and the commit, in the
+#   run's step summary.
+#
+# Each job also writes annotations titled RESULT, readable without a token through
+# GET /repos/{owner}/{repo}/check-runs/{id}/annotations. Logs and results are uploaded as artifacts.
+# Third-party code: only actions/* pinned to full commit SHAs, vcpkg at a pinned commit, and the SwapNet
+# Python pin of contrib/swapnet/requirements-tested-runtime.txt (wheels only).
+
+name: msvc-stage3
+
+on:
+  push:
+    branches: ['ci-msvc-stage3-e9efdc52']
+
+concurrency:
+  group: msvc-stage3-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  BTX_BASE: "e9efdc52013879524c12dd68edcfbd7237255405"
+  WORKFLOW_FILE: ".github/workflows/msvc-stage3.yml"
+  # The vcpkg tool commit of the earlier native Windows fork runs (3 Nov 2026). vcpkg.json's
+  # builtin-baseline (c82f7466, 2024.09.30) still decides the port versions.
+  VCPKG_COMMIT: "afa249f12f52ed8a3b919f195495ba8b330288d1"
+  # build-btx-windows.ps1 installs Python 3.11; SwapNet links it (cmake/SwapNet.cmake).
+  PY_VER: "3.11.9"
+  BUILD_DIR: "build-windows-msvc"
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  build:
+    name: build (cl.exe, test_btx)
+    if: ${{ github.repository_owner != 'btxchain' && github.ref_name == 'ci-msvc-stage3-e9efdc52' }}
+    runs-on: windows-2022
+    timeout-minutes: 355
+    outputs:
+      ok: ${{ steps.pack.outputs.ok }}
+      python: ${{ steps.py.outputs.python-version }}
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      LOGS: 'D:\w\logs'
+      META: 'D:\w\meta'
+      VCPKG_ROOT: 'D:\w\vcpkg'
+      VCPKG_DISABLE_METRICS: "1"
+      VCPKG_BINARY_SOURCES: 'clear;files,D:\w\vbc,readwrite'
+      MSYS_NO_PATHCONV: "1"
+    steps:
+      - name: Start (runner facts, no CRLF conversion, the Visual Studio environment helper)
+        run: |
+          New-Item -ItemType Directory -Force -Path $env:LOGS, $env:META, 'D:\w\vbc' | Out-Null
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+          $cs = Get-CimInstance Win32_ComputerSystem
+          $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+          $disk = @(Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Name -in 'C', 'D' } |
+            ForEach-Object { '{0}: {1} GB free' -f $_.Name, [math]::Round($_.Free / 1GB) })
+          [ordered]@{
+            image = "$env:ImageOS $env:ImageVersion"
+            cpu = $cpu.Name.Trim()
+            logical_cpus = [Environment]::ProcessorCount
+            ram_gb = [math]::Round($cs.TotalPhysicalMemory / 1GB, 1)
+            disk = $disk
+          } | ConvertTo-Json | Set-Content -LiteralPath "$env:META\runner.json" -Encoding utf8
+          Get-Content -LiteralPath "$env:META\runner.json"
+          @'
+          """Run a command inside the x64 Visual Studio environment and keep its output.
+
+          The environment comes from VsDevCmd.bat, found with vswhere, and the CMake found on PATH goes first,
+          as in contrib/devtools/build-btx-windows.ps1. Each run writes <name>.start.json before and <name>.json
+          after into META, so a run cut off by a time limit shows up as started but not finished.
+          """
+          import json
+          import os
+          import shutil
+          import subprocess
+          import sys
+          import time
+
+          META = os.environ.get("META", r"D:\w\meta")
+          _ENV = {}
+
+
+          def vs_env():
+              if _ENV:
+                  return _ENV
+              root = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+              vswhere = os.path.join(root, "Microsoft Visual Studio", "Installer", "vswhere.exe")
+              vs = subprocess.run([vswhere, "-latest", "-products", "*", "-requires",
+                                   "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"],
+                                  capture_output=True, text=True, errors="replace").stdout.strip()
+              devcmd = os.path.join(vs, "Common7", "Tools", "VsDevCmd.bat") if vs else ""
+              if not devcmd or not os.path.isfile(devcmd):
+                  sys.exit("VsDevCmd.bat not found (vswhere: %s)" % (vs or "none"))
+              p = subprocess.run('cmd /d /u /s /c "call "{}" -no_logo -arch=x64 -host_arch=x64 >nul && set"'.format(devcmd),
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+              env = {}
+              for line in p.stdout.decode("utf-16le", errors="replace").splitlines():
+                  k, sep, v = line.partition("=")
+                  if sep and k:
+                      env[k] = v
+              if not any(k.upper() == "VCTOOLSVERSION" for k in env):
+                  sys.stdout.write(p.stderr.decode("utf-8", errors="replace")[-2000:])
+                  sys.exit("VsDevCmd.bat did not set up the x64 environment (exit %d)" % p.returncode)
+              for k in [k for k in env if k.upper() in ("CL", "_CL_", "VSLANG")]:
+                  del env[k]
+              env["VSLANG"] = "1033"  # English compiler messages
+              cmake = shutil.which("cmake")
+              if cmake:
+                  for k in env:
+                      if k.upper() == "PATH":
+                          env[k] = os.path.dirname(cmake) + ";" + env[k]
+              _ENV.update(env)
+              return _ENV
+
+
+          def get(name):
+              for k, v in vs_env().items():
+                  if k.upper() == name.upper():
+                      return v
+              return ""
+
+
+          def which(prog):
+              return shutil.which(prog, path=get("PATH")) or prog
+
+
+          def capture(cmd):
+              p = subprocess.run([which(cmd[0])] + list(cmd[1:]), capture_output=True, env=vs_env())
+              return p.returncode, (p.stdout + p.stderr).decode("utf-8", errors="replace")
+
+
+          def run(name, cmd, log, allow_fail=False):
+              sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+              os.makedirs(META, exist_ok=True)
+              env = vs_env()
+              cmd = [which(cmd[0])] + list(cmd[1:])
+              with open(os.path.join(META, name + ".start.json"), "w") as f:
+                  json.dump({"name": name, "cmd": cmd, "t0": time.time()}, f)
+              t0 = time.time()
+              with open(log, "ab") as out:
+                  out.write(("$ " + subprocess.list2cmdline(cmd) + "\n").encode("utf-8"))
+                  p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+                  for line in p.stdout:
+                      out.write(line)
+                      out.flush()
+                      sys.stdout.write(line.decode("utf-8", errors="replace").rstrip("\r\n") + "\n")
+                  rc = p.wait()
+              secs = time.time() - t0
+              with open(os.path.join(META, name + ".json"), "w") as f:
+                  json.dump({"name": name, "rc": rc, "secs": round(secs, 1)}, f)
+              print("[%s] exit %d after %.1f min" % (name, rc, secs / 60), flush=True)
+              return 0 if rc == 0 or allow_fail else 1
+          '@ | Set-Content -LiteralPath 'D:\w\vs.py' -Encoding utf8
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: py
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: ${{ env.PY_VER }}
+          architecture: x64
+      - name: The tested tree is e9efdc52 plus this file
+        shell: python
+        run: |
+          import json, os, subprocess, sys
+
+
+          def git(*a):
+              return subprocess.run(["git", *a], capture_output=True, text=True, check=True).stdout.strip()
+
+
+          head, parent = git("rev-parse", "HEAD"), git("rev-parse", "HEAD^")
+          changed = git("diff", "--name-only", "HEAD^", "HEAD").splitlines()
+          tree = {"head": head, "parent": parent, "changed": changed, "base": os.environ["BTX_BASE"]}
+          with open(os.path.join(os.environ["META"], "tree.json"), "w") as f:
+              json.dump(tree, f, indent=1)
+          print(json.dumps(tree, indent=1))
+          if parent != os.environ["BTX_BASE"] or changed != [os.environ["WORKFLOW_FILE"]]:
+              print("::error title=RESULT::job=build step=tree status=unexpected parent=%s changed=%s (want %s plus %s only)"
+                    % (parent[:8], ",".join(changed), os.environ["BTX_BASE"][:8], os.environ["WORKFLOW_FILE"]))
+              sys.exit(1)
+      - name: SwapNet Python runtime (contrib/swapnet/requirements-tested-runtime.txt, wheels only)
+        run: |
+          python -m pip install --disable-pip-version-check --only-binary=:all: -r contrib\swapnet\requirements-tested-runtime.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -I -c "import sys, cryptography, sqlite3; from cryptography.hazmat.primitives.ciphers.aead import AESGCM; print(sys.version.split()[0], 'cryptography', cryptography.__version__)"
+      - name: vcpkg tool at the pinned commit (full clone; the manifest's builtin-baseline must be in its history)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -d /d/w/vcpkg/.git ]; then git clone --quiet --no-checkout https://github.com/microsoft/vcpkg.git 'D:\w\vcpkg'; fi
+          git -C 'D:\w\vcpkg' checkout --quiet --detach "$VCPKG_COMMIT"
+          [ "$(git -C 'D:\w\vcpkg' rev-parse HEAD)" = "$VCPKG_COMMIT" ]
+          base=$(python -c "import json; print(json.load(open('vcpkg.json'))['builtin-baseline'])")
+          git -C 'D:\w\vcpkg' cat-file -e "$base^{commit}"
+          echo "vcpkg $VCPKG_COMMIT, builtin-baseline $base"
+      - name: Bootstrap vcpkg
+        run: |
+          & 'D:\w\vcpkg\bootstrap-vcpkg.bat' -disableMetrics
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & 'D:\w\vcpkg\vcpkg.exe' version | Select-Object -First 1
+      - name: Restore the vcpkg binary cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: D:\w\vbc
+          key: vcpkg-bin-x64-windows-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json') }}-${{ github.run_id }}
+          restore-keys: |
+            vcpkg-bin-x64-windows-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json') }}-
+      - name: Toolchain (x64 Visual Studio environment, cl.exe, MSBuild, CMake)
+        shell: python
+        run: |
+          import json, os, sys
+          sys.path.insert(0, r"D:\w")
+          import vs
+
+          facts = {k: vs.get(k) for k in ("VCToolsVersion", "WindowsSDKVersion", "VisualStudioVersion", "VSCMD_VER")}
+          facts["WindowsSDKVersion"] = facts["WindowsSDKVersion"].strip("\\")
+          rc, out = vs.capture(["cl"])
+          facts["cl"] = next((x.strip() for x in out.splitlines() if "Version" in x), out.strip()[:200])
+          facts["cl_path"] = vs.which("cl")
+          rc, out = vs.capture(["msbuild", "-version", "-nologo"])
+          facts["msbuild"] = out.strip().splitlines()[-1] if out.strip() else ""
+          rc, out = vs.capture(["cmake", "--version"])
+          facts["cmake"] = out.strip().splitlines()[0] if out.strip() else ""
+          with open(os.path.join(os.environ["META"], "toolchain.json"), "w") as f:
+              json.dump(facts, f, indent=1)
+          print(json.dumps(facts, indent=1))
+      - name: Configure (build-btx-windows.ps1 -BuildTests -WithoutModelNet options, cl.exe)
+        id: configure
+        timeout-minutes: 90
+        shell: python
+        env:
+          PY_EXE: ${{ steps.py.outputs.python-path }}
+        run: |
+          import os, sys
+          sys.path.insert(0, r"D:\w")
+          import vs
+
+          src = os.environ["GITHUB_WORKSPACE"]
+          bld = os.path.join(src, os.environ["BUILD_DIR"])
+          # The options of contrib/devtools/build-btx-windows.ps1 for -BuildTests -WithoutModelNet (its
+          # default triplet, x64-windows), with this runner's paths. Python3_EXECUTABLE is added: the script
+          # leaves the choice to CMake's search, which on a runner could find another interpreter first.
+          cmd = ["cmake", "-S", src, "-B", bld, "-G", "Visual Studio 17 2022", "-A", "x64",
+                 "-DCMAKE_TOOLCHAIN_FILE=D:/w/vcpkg/scripts/buildsystems/vcpkg.cmake",
+                 "-DVCPKG_TARGET_TRIPLET=x64-windows",
+                 "-DVCPKG_INSTALLED_DIR=D:/w/vi",
+                 "-DVCPKG_INSTALL_OPTIONS=--x-buildtrees-root=D:/w/vbt",
+                 "-DVCPKG_MANIFEST_NO_DEFAULT_FEATURES=ON",
+                 "-DVCPKG_MANIFEST_FEATURES=wallet;tests;zeromq",
+                 "-DBUILD_DAEMON=ON", "-DBUILD_CLI=ON", "-DBUILD_UTIL=ON", "-DBUILD_TX=ON", "-DBUILD_WALLET_TOOL=OFF",
+                 "-DBUILD_GUI=OFF", "-DBUILD_BENCH=OFF", "-DBUILD_TESTS=ON",
+                 "-DENABLE_WALLET=ON", "-DWITH_SQLITE=ON", "-DWITH_ZMQ=ON",
+                 "-DBTX_ENABLE_CUDA_EXPERIMENTAL=OFF", "-DWARN_INCOMPATIBLE_BDB=OFF",
+                 "-DWITH_MODELNET=OFF",
+                 "-DPython3_EXECUTABLE=" + os.environ["PY_EXE"].replace("\\", "/")]
+          sys.exit(vs.run("configure", cmd, os.path.join(os.environ["LOGS"], "configure.log")))
+      - name: Save the vcpkg binary cache
+        if: ${{ !cancelled() && steps.configure.outcome == 'success' }}
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: D:\w\vbc
+          key: vcpkg-bin-x64-windows-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json') }}-${{ github.run_id }}
+      - name: Free the vcpkg build trees
+        if: ${{ steps.configure.outcome == 'success' }}
+        run: |
+          if (Test-Path -LiteralPath 'D:\w\vbt') { Remove-Item -LiteralPath 'D:\w\vbt' -Recurse -Force }
+          Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Name -in 'C', 'D' } |
+            ForEach-Object { '{0}: {1} GB free' -f $_.Name, [math]::Round($_.Free / 1GB) }
+      - name: The C++ compiler is MSVC cl.exe (CMake's own record)
+        shell: python
+        run: |
+          import glob, json, os, re, sys
+
+          bld = os.path.join(os.environ["GITHUB_WORKSPACE"], os.environ["BUILD_DIR"])
+          files = glob.glob(os.path.join(bld, "CMakeFiles", "*", "CMakeCXXCompiler.cmake"))
+          text = open(files[0], encoding="utf-8", errors="replace").read() if files else ""
+
+
+          def cm(name):
+              m = re.search(r'set\(%s "?([^")]*)"?\)' % re.escape(name), text)
+              return m.group(1) if m else ""
+
+
+          cache = {}
+          with open(os.path.join(bld, "CMakeCache.txt"), encoding="utf-8", errors="replace") as f:
+              for line in f:
+                  m = re.match(r"^([A-Za-z0-9_]+):[A-Z]+=(.*)$", line.rstrip("\r\n"))
+                  if m:
+                      cache[m.group(1)] = m.group(2)
+          c = {"id": cm("CMAKE_CXX_COMPILER_ID"), "version": cm("CMAKE_CXX_COMPILER_VERSION"),
+               "path": cm("CMAKE_CXX_COMPILER"), "simulate_id": cm("CMAKE_CXX_SIMULATE_ID"),
+               "arch": cm("MSVC_CXX_ARCHITECTURE_ID")}
+          for k in ("CMAKE_GENERATOR", "VCPKG_TARGET_TRIPLET", "VCPKG_MANIFEST_FEATURES", "Python3_EXECUTABLE",
+                    "OpenMP_CXX_FLAGS", "CMAKE_CXX_FLAGS", "CMAKE_CXX_FLAGS_RELEASE", "WITH_MODELNET",
+                    "ENABLE_WALLET", "BUILD_TESTS"):
+              c[k] = cache.get(k, "")
+          with open(os.path.join(os.environ["META"], "compiler.json"), "w") as f:
+              json.dump(c, f, indent=1)
+          print(json.dumps(c, indent=1))
+          if c["id"] != "MSVC" or c["simulate_id"] or not c["path"].lower().endswith("/cl.exe"):
+              print("::error title=RESULT::job=build step=compiler status=not-msvc id=%s simulate=%s path=%s"
+                    % (c["id"] or "?", c["simulate_id"] or "-", c["path"] or "?"))
+              sys.exit(1)
+      - name: Build test_btx (cmake --build --config Release --target test_btx --parallel)
+        id: build
+        timeout-minutes: 285
+        shell: python
+        run: |
+          import os, sys
+          sys.path.insert(0, r"D:\w")
+          import vs
+
+          bld = os.path.join(os.environ["GITHUB_WORKSPACE"], os.environ["BUILD_DIR"])
+          # EnforceProcessCountAcrossBuilds caps the compilers MSBuild runs at once across projects at the CPU
+          # count (the tree sets UseMultiToolTask), so 16 GB of RAM holds; it changes scheduling, not code.
+          cmd = ["cmake", "--build", bld, "--config", "Release", "--target", "test_btx", "--parallel", "--",
+                 "/p:EnforceProcessCountAcrossBuilds=true"]
+          sys.exit(vs.run("build", cmd, os.path.join(os.environ["LOGS"], "build.log")))
+      - name: Package test_btx.exe and the DLLs next to it
+        id: pack
+        if: ${{ steps.build.outcome == 'success' }}
+        run: |
+          $bin = Join-Path $env:GITHUB_WORKSPACE "$env:BUILD_DIR\bin\Release"
+          if (-not (Test-Path -LiteralPath "$bin\test_btx.exe")) {
+            Write-Output "::error title=RESULT::job=build step=package status=no-test_btx dir=$env:BUILD_DIR/bin/Release"
+            exit 1
+          }
+          New-Item -ItemType Directory -Force -Path 'D:\w\dist' | Out-Null
+          Get-ChildItem -LiteralPath $bin -File | Where-Object { $_.Extension -in '.exe', '.dll' } |
+            Copy-Item -Destination 'D:\w\dist'
+          $files = @(Get-ChildItem -LiteralPath 'D:\w\dist' -File | Sort-Object Name |
+            ForEach-Object { [ordered]@{ name = $_.Name; bytes = $_.Length } })
+          $h = (Get-FileHash -Algorithm SHA256 -LiteralPath 'D:\w\dist\test_btx.exe').Hash.ToLower()
+          [ordered]@{ test_btx_sha256 = $h; files = $files } | ConvertTo-Json -Depth 4 |
+            Set-Content -LiteralPath "$env:META\dist.json" -Encoding utf8
+          Get-Content -LiteralPath "$env:META\dist.json"
+          'ok=yes' | Add-Content -LiteralPath $env:GITHUB_OUTPUT
+      - name: DLLs test_btx.exe imports (dumpbin /dependents); add the toolset's own redistributables
+        if: ${{ steps.pack.outputs.ok == 'yes' }}
+        continue-on-error: true
+        shell: python
+        run: |
+          import json, os, shutil, sys
+          sys.path.insert(0, r"D:\w")
+          import vs
+
+          dist, meta = r"D:\w\dist", os.environ["META"]
+          out = os.path.join(meta, "test_btx-dependents.txt")
+          vs.run("dependents", ["dumpbin", "/nologo", "/dependents", os.path.join(dist, "test_btx.exe")], out, allow_fail=True)
+          with open(out, "rb") as f:
+              dlls = sorted({x.strip() for x in f.read().decode("utf-8", errors="replace").splitlines() if x.strip().lower().endswith(".dll")})
+          # A suite job runs on a fresh runner: DLLs from vcpkg are already next to the exe, Python comes from
+          # setup-python (same version), and a DLL of this toolset's redist folder (OpenMP, CRT) is copied
+          # here when Windows itself does not have it.
+          redist = os.path.join(vs.get("VCToolsRedistDir"), "x64")
+          notes = {}
+          for dll in dlls:
+              low = dll.lower()
+              if os.path.exists(os.path.join(dist, dll)):
+                  notes[dll] = "next to test_btx.exe (vcpkg)"
+              elif low.startswith(("api-ms-", "ext-ms-")) or os.path.exists(os.path.join(r"C:\Windows\System32", dll)):
+                  notes[dll] = "Windows"
+              elif low.startswith("python"):
+                  notes[dll] = "setup-python"
+              else:
+                  hit = next((os.path.join(r, n) for r, _, fs in os.walk(redist) for n in fs if n.lower() == low), "")
+                  if hit:
+                      shutil.copy2(hit, dist)
+                      notes[dll] = "copied from " + os.path.relpath(hit, redist)
+                  else:
+                      notes[dll] = "NOT FOUND on the build runner"
+          with open(os.path.join(meta, "dll-sources.json"), "w") as f:
+              json.dump(notes, f, indent=1)
+          print(json.dumps(notes, indent=1))
+      - name: Upload test_btx and its DLLs
+        if: ${{ steps.pack.outputs.ok == 'yes' }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: msvc-bin
+          path: D:\w\dist
+          retention-days: 7
+          overwrite: true
+      - name: Build record (step summary and RESULT annotation)
+        if: ${{ always() }}
+        shell: python
+        env:
+          PY_VERSION: ${{ steps.py.outputs.python-version }}
+        run: |
+          import json, os, re, sys
+
+          sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+          META, LOGS, WS = os.environ["META"], os.environ["LOGS"], os.environ["GITHUB_WORKSPACE"]
+
+
+          def load(name):
+              try:
+                  with open(os.path.join(META, name), encoding="utf-8-sig") as f:
+                      return json.load(f)
+              except Exception:
+                  return None
+
+
+          def lines(path):
+              try:
+                  with open(path, "rb") as f:
+                      return f.read().decode("utf-8", errors="replace").splitlines()
+              except OSError:
+                  return []
+
+
+          def phase(name):
+              s, e = load(name + ".start.json"), load(name + ".json")
+              if not s:
+                  return {"status": "not reached"}
+              if not e:
+                  return {"status": "did not finish (time limit or cancelled)"}
+              return {"status": "ok" if e["rc"] == 0 else "failed", "rc": e["rc"], "secs": e["secs"]}
+
+
+          RE_E = re.compile(r": (fatal error|error) [A-Z]{1,4}\d{3,5}:")
+
+
+          def first_errors(path, n=20):
+              out, seen, keep = [], set(), 0
+              for x in lines(path):
+                  hit = RE_E.search(x) or x.startswith("CMake Error") or x.lstrip().startswith("error: ")
+                  if hit or keep:
+                      t = re.sub(r"\s*\[[^\]]*\.vcxproj\]\s*$", "", x.strip())
+                      t = t.replace(WS + "\\", "").replace(WS.replace("\\", "/") + "/", "")
+                      if t and t not in seen:
+                          seen.add(t)
+                          out.append(t[:400])
+                      keep = 3 if x.startswith("CMake Error") else max(0, keep - 1)
+                  if len(out) >= n:
+                      break
+              return out
+
+
+          def mins(s):
+              return "%.1f min" % (s / 60.0) if isinstance(s, (int, float)) else "-"
+
+
+          deps = [x.strip() for x in lines(os.path.join(META, "test_btx-dependents.txt")) if x.strip().lower().endswith(".dll")]
+          m = {"tree": load("tree.json") or {}, "runner": load("runner.json") or {}, "toolchain": load("toolchain.json") or {},
+               "compiler": load("compiler.json") or {}, "python": os.environ.get("PY_VERSION", ""),
+               "vcpkg_commit": os.environ.get("VCPKG_COMMIT", ""), "configure": phase("configure"), "build": phase("build"),
+               "dist": load("dist.json") or {}, "test_btx_dependents": deps, "dll_sources": load("dll-sources.json") or {}}
+          m["errors"] = first_errors(os.path.join(LOGS, "build.log")) or first_errors(os.path.join(LOGS, "configure.log"))
+          ok = m["build"].get("status") == "ok" and bool(m["dist"])
+          m["ok"] = ok
+          with open(os.path.join(META, "build-meta.json"), "w") as f:
+              json.dump(m, f, indent=1)
+          c, t, tr, rn = m["compiler"], m["toolchain"], m["tree"], m["runner"]
+          tb = next((x["bytes"] for x in m["dist"].get("files", []) if x.get("name") == "test_btx.exe"), None)
+          md = ["## build: %s" % ("test_btx built with cl.exe" if ok else "FAILED"), "",
+                "| | |", "|---|---|",
+                "| Tested tree | `%s` plus `%s` only (checked; head `%s`) |" % (tr.get("base", "?"), os.environ["WORKFLOW_FILE"], tr.get("head", "?")[:12]),
+                "| Compiler | %s %s (%s), %s |" % (c.get("id", "?"), c.get("version", "?"), c.get("arch", "?"), t.get("cl", "?")),
+                "| Toolset | VCTools %s, Windows SDK %s, MSBuild %s, %s |" % (t.get("VCToolsVersion", "?"), t.get("WindowsSDKVersion", "?"), t.get("msbuild", "?"), t.get("cmake", "?")),
+                "| Configuration | %s, Release, vcpkg %s (%s), ModelNet %s, OpenMP flags `%s` |" % (c.get("CMAKE_GENERATOR", "?"), c.get("VCPKG_TARGET_TRIPLET", "?"), c.get("VCPKG_MANIFEST_FEATURES", "?"), c.get("WITH_MODELNET", "?"), c.get("OpenMP_CXX_FLAGS", "") or "none"),
+                "| Python | %s |" % m["python"],
+                "| Runner | %s; %s; %s logical CPUs; %s GB RAM |" % (rn.get("image", "?"), rn.get("cpu", "?"), rn.get("logical_cpus", "?"), rn.get("ram_gb", "?")),
+                "| Configure | %s, %s |" % (m["configure"]["status"], mins(m["configure"].get("secs"))),
+                "| Build | %s, %s |" % (m["build"]["status"], mins(m["build"].get("secs"))),
+                "| test_btx.exe | %s bytes, sha256 `%s` |" % (tb if tb is not None else "-", m["dist"].get("test_btx_sha256", "-")),
+                "| Imported DLLs | %s |" % ("; ".join("%s: %s" % kv for kv in sorted(m["dll_sources"].items())) or "-"),
+                ""]
+          if m["errors"]:
+              md += ["First errors:", "", "```"] + m["errors"] + ["```", ""]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write("\n".join(md) + "\n")
+          msg = ("job=build status=%s compiler=%s-%s cl=%s vctools=%s configure=%s build=%s head=%s base=%s"
+                 % ("ok" if ok else "failed", c.get("id", "?"), c.get("version", "?"), t.get("cl", "?"), t.get("VCToolsVersion", "?"),
+                    mins(m["configure"].get("secs")), mins(m["build"].get("secs")), tr.get("head", "?")[:8], tr.get("base", "?")[:8]))
+          if not ok and m["errors"]:
+              msg += " first=" + m["errors"][0][:300]
+          msg = msg.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+          print("::%s title=RESULT::%s" % ("notice" if ok else "error", msg))
+      - name: Upload the build record
+        if: ${{ always() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: msvc-build-meta
+          path: D:\w\meta
+          retention-days: 30
+          overwrite: true
+          if-no-files-found: ignore
+      - name: Upload the build logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: logs-build
+          path: D:\w\logs
+          retention-days: 30
+          overwrite: true
+          if-no-files-found: ignore
+
+  suite:
+    name: suite ${{ matrix.key }}
+    needs: build
+    if: ${{ needs.build.outputs.ok == 'yes' }}
+    runs-on: windows-2022
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - key: verifier_air
+            suites: matmul_v4_rc_stage3_verifier_air_tests
+            expect: "32"
+          - key: coupled_bank_stream
+            suites: matmul_v4_rc_stage3_coupled_bank_stream_tests
+            expect: "9"
+          - key: air_recurse
+            suites: matmul_v4_rc_air_recurse_tests,wide128_tests
+            expect: "20,2"
+    env:
+      SUITES: ${{ matrix.suites }}
+      EXPECT: ${{ matrix.expect }}
+      RES: 'D:\w\res'
+      BUDGET_MIN: "330"
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: msvc-bin
+          path: D:\w\bin
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: ${{ needs.build.outputs.python }}
+          architecture: x64
+      - name: Run (test_btx --run_test=<suite> --log_level=test_suite --report_level=detailed)
+        timeout-minutes: 340
+        shell: python
+        run: |
+          import json, os, subprocess, sys, threading, time
+
+          sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+          res, work, exe = os.environ["RES"], r"D:\w\work", r"D:\w\bin\test_btx.exe"
+          os.makedirs(res, exist_ok=True)
+          os.makedirs(work, exist_ok=True)
+          budget, t_start = float(os.environ["BUDGET_MIN"]) * 60, time.time()
+          # The suites' opt-in gates stay off, as in a default run.
+          env = {k: v for k, v in os.environ.items()
+                 if not k.upper().startswith(("BTX_RUN_STAGE3_", "BTX_RC_AIR_RECURSE_"))}
+          try:
+              lc = subprocess.run([exe, "--list_content"], capture_output=True, env=env, cwd=work, timeout=900)
+              with open(os.path.join(res, "list_content.txt"), "wb") as f:
+                  f.write(lc.stdout + lc.stderr)
+              print("list_content: exit %d (0x%08X)" % (lc.returncode, lc.returncode & 0xFFFFFFFF), flush=True)
+          except subprocess.TimeoutExpired:
+              print("list_content: no answer in 15 min", flush=True)
+          for suite in [s for s in os.environ["SUITES"].split(",") if s]:
+              left = budget - (time.time() - t_start)
+              cmd = [exe, "--run_test=" + suite, "--log_level=test_suite", "--report_level=detailed"]
+              print("$ " + subprocess.list2cmdline(cmd), flush=True)
+              t0, killed = time.time(), []
+              p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, cwd=work,
+                                   creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+
+              def kill(pid=p.pid, mark=killed):
+                  mark.append(time.time())
+                  subprocess.call(["taskkill", "/F", "/T", "/PID", str(pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+              timer = threading.Timer(max(60.0, left), kill)
+              timer.daemon = True
+              timer.start()
+              with open(os.path.join(res, suite + ".log"), "wb") as f:
+                  for line in p.stdout:
+                      f.write(line)
+                      f.flush()
+                      sys.stdout.write(line.decode("utf-8", errors="replace").rstrip("\r\n") + "\n")
+              rc = p.wait()
+              timer.cancel()
+              secs = time.time() - t0
+              with open(os.path.join(res, suite + ".rc.json"), "w") as f:
+                  json.dump({"suite": suite, "cmd": cmd, "rc": rc, "secs": round(secs, 1), "timed_out": bool(killed)}, f, indent=1)
+              print("[%s] exit %d (0x%08X) after %.1f min%s" % (suite, rc, rc & 0xFFFFFFFF, secs / 60,
+                                                                 " (stopped at the time limit)" if killed else ""), flush=True)
+      - name: Report (counts from the Boost.Test detailed report; RESULT annotations)
+        if: ${{ always() }}
+        shell: python
+        run: |
+          import json, os, re, sys
+
+          sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+          res = os.environ["RES"]
+          suites = [s for s in os.environ["SUITES"].split(",") if s]
+          expect = [int(x) for x in os.environ["EXPECT"].split(",")]
+          RE_HDR = re.compile(r'^(\s*)Test (module|suite|case) "([^"]+)" (has passed|was skipped|has timed out|was aborted|has failed)')
+          RE_STAT = re.compile(r"^\s*(\d+) (test case|assertion)s? out of (\d+) (passed|failed|aborted|skipped|timed-out)\s*$")
+          RE_ERR = re.compile(r'^(.*?)\((\d+)\): (fatal error|error): in "([^"]+)": (.*)$')
+          RE_ENTER = re.compile(r'Entering test case "([^"]+)"')
+          RE_LEAVE = re.compile(r'Leaving test case "([^"]+)"; testing time: (\d+)(us|mks|ms|s)\b')
+          RE_RUNNING = re.compile(r"^Running (\d+) test cases?")
+          UNIT = {"us": 1e-6, "mks": 1e-6, "ms": 1e-3, "s": 1.0}
+          NT = {0xC0000005: "access violation", 0xC00000FD: "stack overflow", 0xC0000135: "a DLL was not found",
+                0xC0000139: "an entry point was not found", 0xC0000409: "fast fail", 0xC0000094: "integer divide by zero",
+                0xC0000095: "integer overflow", 0xC000001D: "illegal instruction", 0xC0000374: "heap corruption",
+                0xC0000017: "out of memory"}
+
+
+          def read(path):
+              try:
+                  with open(path, "rb") as f:
+                      return f.read().decode("utf-8", errors="replace")
+              except OSError:
+                  return None
+
+
+          def listed(suite, text):
+              n, inside = None, False
+              for line in (text or "").splitlines():
+                  if not line.strip():
+                      continue
+                  indent = len(line) - len(line.lstrip(" "))
+                  name = line.strip().rstrip("*")
+                  if indent == 0:
+                      inside = name == suite
+                      if inside:
+                          n = 0
+                  elif inside and indent == 4:
+                      n += 1
+              return n
+
+
+          def parse(suite, text):
+              r = {"running": None, "entered": [], "left": [], "times": {}, "errors": {}, "report": False,
+                   "suite_status": "", "tc": {}, "asr": {}, "cases": {}}
+              block = None
+              for raw in text.splitlines():
+                  line = raw.rstrip()
+                  s = line.strip()
+                  m = RE_RUNNING.match(s)
+                  if m and r["running"] is None:
+                      r["running"] = int(m.group(1))
+                  m = RE_ENTER.search(s)
+                  if m:
+                      r["entered"].append(m.group(1))
+                  m = RE_LEAVE.search(s)
+                  if m:
+                      r["left"].append(m.group(1))
+                      r["times"][m.group(1)] = int(m.group(2)) * UNIT[m.group(3)]
+                  m = RE_ERR.match(s)
+                  if m:
+                      where = "%s(%s)" % (re.split(r"[\\/]", m.group(1))[-1], m.group(2))
+                      r["errors"].setdefault(m.group(4).split("/")[-1], []).append("%s: %s: %s" % (where, m.group(3), m.group(5)))
+                  m = RE_HDR.match(line)
+                  if m:
+                      kind, name, descr = m.group(2), m.group(3), m.group(4)
+                      if kind == "suite" and name == suite:
+                          r["report"], r["suite_status"], block = True, descr, "suite"
+                      elif kind == "case" and (name.startswith(suite + "/") or block in ("suite", "case")):
+                          r["cases"][name.split("/")[-1]] = descr
+                          block = "case"
+                      else:
+                          block = None
+                      continue
+                  if block == "suite":
+                      m = RE_STAT.match(line)
+                      if m:
+                          d = r["tc"] if m.group(2) == "test case" else r["asr"]
+                          d[m.group(4)] = int(m.group(1))
+                          d["total"] = int(m.group(3))
+              return r
+
+
+          def ann(level, msg):
+              print("::%s title=RESULT::%s" % (level, msg.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")), flush=True)
+
+
+          lc = read(os.path.join(res, "list_content.txt"))
+          bad, md = False, []
+          for suite, exp in zip(suites, expect):
+              text = read(os.path.join(res, suite + ".log"))
+              rcj = json.loads(read(os.path.join(res, suite + ".rc.json")) or "null")
+              r = parse(suite, text or "")
+              rc = rcj["rc"] if rcj else None
+              if text is None:
+                  status = "not run"
+              elif rcj is None:
+                  status = "cut off (step time limit)"
+              elif rcj.get("timed_out"):
+                  status = "stopped at the time limit"
+              elif rc == 0 and r["report"] and r["suite_status"] == "has passed":
+                  status = "pass"
+              elif rc == 200 and "no test cases matching filter" in text:
+                  status = "absent"
+              elif rc in (200, 201):
+                  status = "fail"
+              else:
+                  status = "crash"
+              tc, asr = r["tc"], r["asr"]
+              if r["report"]:
+                  passed, failed = tc.get("passed", 0), tc.get("failed", 0)
+                  failing = [c for c, d in r["cases"].items() if d != "has passed"]
+              else:
+                  failing = sorted(r["errors"])
+                  passed, failed = len([c for c in r["left"] if c not in r["errors"]]), len(failing)
+              total = tc.get("total") or r["running"] or exp
+              n_listed = listed(suite, lc)
+              rec = {"suite": suite, "status": status, "expected": exp, "listed": n_listed, "running": r["running"],
+                     "cases_total": total, "passed": passed, "failed": failed, "aborted": tc.get("aborted", 0),
+                     "skipped": tc.get("skipped", 0), "timed_out_cases": tc.get("timed-out", 0),
+                     "assertions_passed": asr.get("passed", 0), "assertions_failed": asr.get("failed", 0),
+                     "assertions_total": asr.get("total", 0), "rc": rc,
+                     "rc_hex": "" if rc is None else "0x%08X" % (rc & 0xFFFFFFFF),
+                     "rc_note": "" if rc is None else NT.get(rc & 0xFFFFFFFF, ""),
+                     "secs": rcj["secs"] if rcj else None, "report_found": r["report"],
+                     "crashed_in": r["entered"][-1] if len(r["entered"]) > len(r["left"]) else "",
+                     "failing": [{"case": c, "status": r["cases"].get(c, ""), "first": (r["errors"].get(c) or [""])[0][:400]}
+                                 for c in failing],
+                     "slowest": [[c, round(s, 1)] for c, s in sorted(r["times"].items(), key=lambda kv: -kv[1])[:3]]}
+              with open(os.path.join(res, suite + ".result.json"), "w") as f:
+                  json.dump(rec, f, indent=1)
+              counts_ok = passed == exp and n_listed in (None, exp)
+              if status != "pass":
+                  bad = True
+              t = "%.1f min" % (rec["secs"] / 60) if rec["secs"] is not None else "-"
+              odd = rec["rc_hex"] if rc not in (None, 0, 200, 201) else ""
+              ann("notice" if status == "pass" and counts_ok else ("warning" if status == "pass" else "error"),
+                  "suite=%s status=%s cases=%d/%d failed=%d aborted=%d skipped=%d assertions=%d/%d exit=%s %s time=%s listed=%s expected=%d"
+                  % (suite, status, passed, total, failed, rec["aborted"], rec["skipped"], rec["assertions_passed"],
+                     rec["assertions_total"], rc, odd + (" " + rec["rc_note"] if rec["rc_note"] else ""), t, n_listed, exp))
+              for x in rec["failing"][:8]:
+                  ann("error", "suite=%s case=%s status=%s first=%s" % (suite, x["case"], x["status"] or "?", x["first"] or "-"))
+              if rec["crashed_in"] and status != "pass":
+                  ann("error", "suite=%s last case entered and not left: %s" % (suite, rec["crashed_in"]))
+              md += ["### %s: %s" % (suite, status), "",
+                     "| Cases passed | Failed | Aborted | Skipped | Assertions passed | Exit | Time | Listed / expected |",
+                     "|---|---|---|---|---|---|---|---|",
+                     "| %d of %d | %d | %d | %d | %d of %d | %s %s | %s | %s / %d |"
+                     % (passed, total, failed, rec["aborted"], rec["skipped"], rec["assertions_passed"], rec["assertions_total"],
+                        rc, odd + (" (" + rec["rc_note"] + ")" if rec["rc_note"] else ""), t, n_listed, exp), ""]
+              if rec["failing"]:
+                  md += ["Failing cases, first error:", ""] + ["- `%s` (%s): %s" % (x["case"], x["status"] or "?", x["first"] or "-") for x in rec["failing"]] + [""]
+              if rec["slowest"]:
+                  md += ["Slowest cases: " + ", ".join("`%s` %.0f s" % (c, s) for c, s in rec["slowest"]), ""]
+              md += ["Command: `test_btx.exe --run_test=%s --log_level=test_suite --report_level=detailed`" % suite, ""]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write("\n".join(md) + "\n")
+          sys.exit(1 if bad else 0)
+      - name: Upload logs and results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: result-${{ matrix.key }}
+          path: D:\w\res
+          retention-days: 30
+          overwrite: true
+          if-no-files-found: warn
+
+  summary:
+    name: summary
+    needs: [build, suite]
+    if: ${{ always() && github.repository_owner != 'btxchain' && github.ref_name == 'ci-msvc-stage3-e9efdc52' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Results of the suite jobs
+        continue-on-error: true
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: result-*
+          path: res
+      - name: Build record
+        continue-on-error: true
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: msvc-build-meta
+          path: meta
+      - name: One table (step summary and RESULT annotation)
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          SUITE_RESULT: ${{ needs.suite.result }}
+        run: |
+          python3 - <<'PY'
+          import glob, json, os, sys
+
+
+          def load(p):
+              try:
+                  with open(p, encoding="utf-8-sig") as f:
+                      return json.load(f)
+              except Exception:
+                  return None
+
+
+          ORDER = [("matmul_v4_rc_stage3_verifier_air_tests", 32), ("matmul_v4_rc_stage3_coupled_bank_stream_tests", 9),
+                   ("matmul_v4_rc_air_recurse_tests", 20), ("wide128_tests", 2)]
+          meta = load("meta/build-meta.json") or {}
+          recs = {}
+          for p in glob.glob("res/*/*.result.json"):
+              r = load(p)
+              if r:
+                  recs[r["suite"]] = r
+          tr, c, t, rn = meta.get("tree") or {}, meta.get("compiler") or {}, meta.get("toolchain") or {}, meta.get("runner") or {}
+          url = "%s/%s/actions/runs/%s" % (os.environ["GITHUB_SERVER_URL"], os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_RUN_ID"])
+          md = ["## MSVC stage-3 suites at %s" % (tr.get("base") or os.environ.get("BTX_BASE", "?"))[:8], "",
+                "- Commit: `%s` (btxchain/btx release-0.34.18), plus `%s` only; branch head `%s`."
+                % (tr.get("base", "?"), os.environ.get("WORKFLOW_FILE", "?"), tr.get("head", "?")),
+                "- Compiler: %s %s (%s), `%s`; VCTools %s, Windows SDK %s, %s."
+                % (c.get("id", "?"), c.get("version", "?"), c.get("arch", "?"), t.get("cl", "?"), t.get("VCToolsVersion", "?"),
+                   t.get("WindowsSDKVersion", "?"), t.get("msbuild", "?")),
+                "- Build: %s, Release, vcpkg %s (%s), ModelNet OFF (build-btx-windows.ps1 -BuildTests -WithoutModelNet options); "
+                "target test_btx; Python %s." % (c.get("CMAKE_GENERATOR", "?"), c.get("VCPKG_TARGET_TRIPLET", "?"),
+                                                  c.get("VCPKG_MANIFEST_FEATURES", "?"), meta.get("python", "?")),
+                "- Runner: %s, %s, %s logical CPUs, %s GB RAM. Build job: %s. Suite jobs: %s."
+                % (rn.get("image", "?"), rn.get("cpu", "?"), rn.get("logical_cpus", "?"), rn.get("ram_gb", "?"),
+                   os.environ["BUILD_RESULT"], os.environ["SUITE_RESULT"]),
+                "- Run: %s" % url, "",
+                "| Suite | Status | Cases passed | Failed | Aborted | Assertions passed | Exit | Time |",
+                "|---|---|---|---|---|---|---|---|"]
+          ok, short = meta.get("ok") is True, []
+          for suite, exp in ORDER:
+              r = recs.get(suite)
+              if not r:
+                  ok = False
+                  md.append("| `%s` | no result | - | - | - | - | - | - |" % suite)
+                  short.append("%s=no-result" % suite)
+                  continue
+              tm = "%.1f min" % (r["secs"] / 60) if r.get("secs") is not None else "-"
+              odd = r["rc_hex"] if r["rc"] not in (None, 0, 200, 201) else ""
+              md.append("| `%s` | %s | %d of %d (expected %d) | %d | %d | %d of %d | %s %s | %s |"
+                        % (suite, r["status"], r["passed"], r["cases_total"], exp, r["failed"], r["aborted"],
+                           r["assertions_passed"], r["assertions_total"], r["rc"], odd, tm))
+              if r["status"] != "pass" or r["passed"] != exp:
+                  ok = False
+              short.append("%s=%s %d/%d %s" % (suite, r["status"], r["passed"], r["cases_total"], tm))
+          md.append("")
+          for suite, _ in ORDER:
+              r = recs.get(suite) or {}
+              for x in r.get("failing", []):
+                  md.append("- `%s/%s` (%s): %s" % (suite, x["case"], x["status"] or "?", x["first"] or "-"))
+          if meta.get("errors") and not meta.get("ok"):
+              md += ["", "First build errors:", "", "```"] + meta["errors"] + ["```"]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write("\n".join(md) + "\n")
+          print("\n".join(md))
+          msg = "all=%s commit=%s compiler=%s-%s %s | %s" % ("pass" if ok else "NOT-PASS", (tr.get("base") or "?")[:8], c.get("id", "?"),
+                                                            c.get("version", "?"), t.get("cl", "?"), " | ".join(short))
+          print("::%s title=RESULT::%s" % ("notice" if ok else "error", msg.replace("%", "%25").replace("\n", "%0A")))
+          sys.exit(0 if ok else 1)
+          PY
