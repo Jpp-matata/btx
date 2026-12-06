@@ -636,6 +636,77 @@ BOOST_AUTO_TEST_CASE(import_staging_left_by_a_killed_import_is_removed)
     BOOST_CHECK_EQUAL(restarted.Store().ArtifactBytes(model.artifact_id), model_bytes);
 }
 
+BOOST_AUTO_TEST_CASE(import_staging_of_a_running_import_stays)
+{
+    // btx-capabilityd opens the catalog btx-modeld imports into. Its
+    // ModelCatalog must leave the staging of an import still running, in this
+    // process or in another one.
+    SafetyReset reset;
+    const fs::path dir = m_path_root / "safety-import-running";
+    std::string err;
+    modelnet::Digest48 running;
+    BOOST_REQUIRE(modelnet::Digest48::FromHex(std::string(96, 'c'), running, err));
+    const std::vector<unsigned char> piece(1000, 0x5a);
+    modelnet::ModelCatalog cat{dir, 1 << 20};
+    const fs::path staged = cat.Store().Root() / "artifacts" / running.Hex().c_str();
+    const fs::path marker = dir / "import-staging" / running.Hex().c_str();
+    {
+        const modelnet::ImportStagingMarker held{cat.Store(), running};
+        BOOST_REQUIRE(held.Held());
+        BOOST_REQUIRE(fs::exists(marker));
+        BOOST_REQUIRE(cat.Store().PutVerifiedPiece(running, 0, 0, piece, modelnet::ChunkLeaf(0, piece), err));
+        const modelnet::ImportStagingMarker twice{cat.Store(), running};
+        BOOST_CHECK(!twice.Held());
+        modelnet::ModelCatalog other{dir, 1 << 20};
+        BOOST_CHECK(fs::exists(staged));
+        BOOST_CHECK(fs::exists(marker));
+        BOOST_CHECK_EQUAL(other.UsedBytes(), piece.size());
+    }
+    // The staging is still there, as when its removal fails: the marker stays
+    // for the next start.
+    BOOST_CHECK(fs::exists(marker));
+#ifndef WIN32
+    int ready[2], done[2];
+    BOOST_REQUIRE(pipe(ready) == 0);
+    BOOST_REQUIRE(pipe(done) == 0);
+    const pid_t child = fork();
+    BOOST_REQUIRE(child >= 0);
+    if (child == 0) {
+        // The child holds the marker until the parent closes `done`.
+        close(ready[0]);
+        close(done[1]);
+        char c{'0'};
+        {
+            const modelnet::ImportStagingMarker held{cat.Store(), running};
+            if (held.Held()) c = '1';
+            (void)!write(ready[1], &c, 1);
+            (void)!read(done[0], &c, 1);
+        }
+        _exit(0);
+    }
+    close(ready[1]);
+    close(done[0]);
+    char c{0};
+    const bool child_ready{read(ready[0], &c, 1) == 1 && c == '1'};
+    BOOST_CHECK(child_ready);
+    if (child_ready) {
+        modelnet::ModelCatalog other{dir, 1 << 20};
+        BOOST_CHECK(fs::exists(staged));
+        BOOST_CHECK(fs::exists(marker));
+    }
+    close(done[1]);
+    close(ready[0]);
+    int status{0};
+    BOOST_CHECK_EQUAL(waitpid(child, &status, 0), child);
+    BOOST_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+#endif
+    // Nobody holds it now: the next start removes the staging and its marker.
+    modelnet::ModelCatalog restarted{dir, 1 << 20};
+    BOOST_CHECK(!fs::exists(staged));
+    BOOST_CHECK(!fs::exists(marker));
+    BOOST_CHECK_EQUAL(restarted.UsedBytes(), 0);
+}
+
 #ifndef WIN32
 BOOST_AUTO_TEST_CASE(import_staging_removal_never_follows_a_link)
 {
