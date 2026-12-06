@@ -1,0 +1,1310 @@
+# Fork-only run for the compute qualification registry fix, on btxchain/btx release-0.34.18 at 885438ba.
+#
+# Not proposed upstream: upstream runs no GitHub-hosted CI for C++ (.github/workflows/README.md). Branch
+# ci-qual-lock-885438ba is three commits on 885438ba: the two new test cases only, then the fix (its tree is
+# the PR commit's tree, checked below), then this file. The workflow runs only on a push to that branch,
+# outside btxchain, with a read-only token, and publishes nothing.
+#
+# Every job runs twice, side by side: state "base" is 885438ba plus the tests, state "fix" adds the fix.
+# - windows: cl.exe (MSVC), with the build steps of msvc-stage3.yml unchanged (the CMake options that
+#   contrib/devtools/build-btx-windows.ps1 passes for -BuildTests -WithoutModelNet). Runs
+#   compute_profile_tests once, then each new case 5 times, each in its own process.
+# - linux-tsan: clang 18 with ThreadSanitizer, ModelNet and wallet off, the repository's TSan
+#   suppressions. The same runs; counts TSan reports, the ones whose racing accesses are in the
+#   qualification registry, and of those the ones in Health()/Healthy() (TSan does not see flock).
+# - linux-modelnet: GCC Release with ModelNet on (OpenSSL 3.5.4 static, checked against the release's
+#   .sha256), wallet on. Runs the four suites that use the registry: compute_profile_tests,
+#   compute_economy_tests, compute_economy_review_tests, pwc_v03414_review_tests.
+# - summary: one table.
+#
+# Each job writes annotations titled RESULT, readable without a token through
+# GET /repos/{owner}/{repo}/check-runs/{id}/annotations. Logs and results are uploaded as artifacts.
+# Third-party code: only actions/* pinned to full commit SHAs, vcpkg at a pinned commit, the SwapNet Python
+# pin of contrib/swapnet/requirements-tested-runtime.txt (wheels only), Ubuntu packages, and OpenSSL 3.5.4.
+
+name: qual-lock
+
+on:
+  push:
+    branches: ['ci-qual-lock-885438ba']
+
+concurrency:
+  group: qual-lock-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  BTX_BASE: "885438bafbb1b8d942ccb13bd8d5da8378be6fe7"
+  PR_TREE: "62357adfdeea9c851d9473a6dc705330f48f981d"
+  WORKFLOW_FILE: ".github/workflows/qual-lock.yml"
+  NEW_CASES: "qualification_redeems_once_across_threads,qualification_redeems_once_across_instances"
+  # The vcpkg tool commit of the earlier native Windows fork runs (3 Nov 2026). vcpkg.json's
+  # builtin-baseline still decides the port versions.
+  VCPKG_COMMIT: "afa249f12f52ed8a3b919f195495ba8b330288d1"
+  # build-btx-windows.ps1 installs Python 3.11; SwapNet links it (cmake/SwapNet.cmake).
+  PY_VER: "3.11.9"
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  windows:
+    name: windows ${{ matrix.state }}
+    if: ${{ github.repository_owner != 'btxchain' && github.ref_name == 'ci-qual-lock-885438ba' }}
+    runs-on: windows-2022
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        state: [base, fix]
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      STATE: ${{ matrix.state }}
+      JOB_KEY: windows
+      BUILD_DIR: "build-windows-msvc"
+      LOGS: 'D:\w\logs'
+      META: 'D:\w\meta'
+      RES: 'D:\w\res'
+      VCPKG_ROOT: 'D:\w\vcpkg'
+      VCPKG_DISABLE_METRICS: "1"
+      VCPKG_BINARY_SOURCES: 'clear;files,D:\w\vbc,readwrite'
+      MSYS_NO_PATHCONV: "1"
+      RUNS: "suite=compute_profile_tests=1;threads=compute_profile_tests/qualification_redeems_once_across_threads=5;instances=compute_profile_tests/qualification_redeems_once_across_instances=5"
+      RUN_TIMEOUT: "600"
+    steps:
+      - name: Start (runner facts, no CRLF conversion, the Visual Studio environment helper)
+        run: |
+          New-Item -ItemType Directory -Force -Path $env:LOGS, $env:META, 'D:\w\vbc' | Out-Null
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+          $cs = Get-CimInstance Win32_ComputerSystem
+          $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+          $disk = @(Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Name -in 'C', 'D' } |
+            ForEach-Object { '{0}: {1} GB free' -f $_.Name, [math]::Round($_.Free / 1GB) })
+          [ordered]@{
+            image = "$env:ImageOS $env:ImageVersion"
+            cpu = $cpu.Name.Trim()
+            logical_cpus = [Environment]::ProcessorCount
+            ram_gb = [math]::Round($cs.TotalPhysicalMemory / 1GB, 1)
+            disk = $disk
+          } | ConvertTo-Json | Set-Content -LiteralPath "$env:META\runner.json" -Encoding utf8
+          Get-Content -LiteralPath "$env:META\runner.json"
+          @'
+          """Run a command inside the x64 Visual Studio environment and keep its output.
+
+          The environment comes from VsDevCmd.bat, found with vswhere, and the CMake found on PATH goes first,
+          as in contrib/devtools/build-btx-windows.ps1. Each run writes <name>.start.json before and <name>.json
+          after into META, so a run cut off by a time limit shows up as started but not finished.
+          """
+          import json
+          import os
+          import shutil
+          import subprocess
+          import sys
+          import time
+
+          META = os.environ.get("META", r"D:\w\meta")
+          _ENV = {}
+
+
+          def vs_env():
+              if _ENV:
+                  return _ENV
+              root = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+              vswhere = os.path.join(root, "Microsoft Visual Studio", "Installer", "vswhere.exe")
+              vs = subprocess.run([vswhere, "-latest", "-products", "*", "-requires",
+                                   "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"],
+                                  capture_output=True, text=True, errors="replace").stdout.strip()
+              devcmd = os.path.join(vs, "Common7", "Tools", "VsDevCmd.bat") if vs else ""
+              if not devcmd or not os.path.isfile(devcmd):
+                  sys.exit("VsDevCmd.bat not found (vswhere: %s)" % (vs or "none"))
+              p = subprocess.run('cmd /d /u /s /c "call "{}" -no_logo -arch=x64 -host_arch=x64 >nul && set"'.format(devcmd),
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+              env = {}
+              for line in p.stdout.decode("utf-16le", errors="replace").splitlines():
+                  k, sep, v = line.partition("=")
+                  if sep and k:
+                      env[k] = v
+              if not any(k.upper() == "VCTOOLSVERSION" for k in env):
+                  sys.stdout.write(p.stderr.decode("utf-8", errors="replace")[-2000:])
+                  sys.exit("VsDevCmd.bat did not set up the x64 environment (exit %d)" % p.returncode)
+              for k in [k for k in env if k.upper() in ("CL", "_CL_", "VSLANG")]:
+                  del env[k]
+              env["VSLANG"] = "1033"  # English compiler messages
+              cmake = shutil.which("cmake")
+              if cmake:
+                  for k in env:
+                      if k.upper() == "PATH":
+                          env[k] = os.path.dirname(cmake) + ";" + env[k]
+              _ENV.update(env)
+              return _ENV
+
+
+          def get(name):
+              for k, v in vs_env().items():
+                  if k.upper() == name.upper():
+                      return v
+              return ""
+
+
+          def which(prog):
+              return shutil.which(prog, path=get("PATH")) or prog
+
+
+          def capture(cmd):
+              p = subprocess.run([which(cmd[0])] + list(cmd[1:]), capture_output=True, env=vs_env())
+              return p.returncode, (p.stdout + p.stderr).decode("utf-8", errors="replace")
+
+
+          def run(name, cmd, log, allow_fail=False):
+              sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+              os.makedirs(META, exist_ok=True)
+              env = vs_env()
+              cmd = [which(cmd[0])] + list(cmd[1:])
+              with open(os.path.join(META, name + ".start.json"), "w") as f:
+                  json.dump({"name": name, "cmd": cmd, "t0": time.time()}, f)
+              t0 = time.time()
+              with open(log, "ab") as out:
+                  out.write(("$ " + subprocess.list2cmdline(cmd) + "\n").encode("utf-8"))
+                  p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+                  for line in p.stdout:
+                      out.write(line)
+                      out.flush()
+                      sys.stdout.write(line.decode("utf-8", errors="replace").rstrip("\r\n") + "\n")
+                  rc = p.wait()
+              secs = time.time() - t0
+              with open(os.path.join(META, name + ".json"), "w") as f:
+                  json.dump({"name": name, "rc": rc, "secs": round(secs, 1)}, f)
+              print("[%s] exit %d after %.1f min" % (name, rc, secs / 60), flush=True)
+              return 0 if rc == 0 or allow_fail else 1
+          '@ | Set-Content -LiteralPath 'D:\w\vs.py' -Encoding utf8
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          fetch-depth: 4
+      - id: py
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: ${{ env.PY_VER }}
+          architecture: x64
+      - name: The tested trees (885438ba, tests, fix = the PR tree, this file); check out this job's state
+        shell: python
+        run: |
+          import json, os, subprocess, sys
+
+
+          def git(*a):
+              return subprocess.run(["git", *a], capture_output=True, text=True, check=True).stdout.strip()
+
+
+          def names(a, b):
+              return sorted(git("diff", "--name-only", a, b).splitlines())
+
+
+          # HEAD is this file's commit; below it the fix, the tests, and 885438ba.
+          w, f, t, b = (git("rev-parse", "HEAD" + "^" * i) for i in range(4))
+          problems = []
+          if b != os.environ["BTX_BASE"]:
+              problems.append("base is %s" % b[:12])
+          if names(b, t) != ["src/test/compute_profile_tests.cpp"]:
+              problems.append("the test commit changes %s" % ",".join(names(b, t)))
+          if names(t, f) != ["src/matmul/compute_qualification.cpp", "src/matmul/compute_qualification.h"]:
+              problems.append("the fix commit changes %s" % ",".join(names(t, f)))
+          if names(f, w) != [os.environ["WORKFLOW_FILE"]]:
+              problems.append("the workflow commit changes %s" % ",".join(names(f, w)))
+          for c in (w, f, t):
+              if len(git("rev-list", "--parents", "-n", "1", c).split()) != 2:
+                  problems.append("%s is not a one-parent commit" % c[:12])
+          f_tree = git("rev-parse", f + "^{tree}")
+          if f_tree != os.environ["PR_TREE"]:
+              problems.append("the fix tree is %s, not the PR commit's %s" % (f_tree[:12], os.environ["PR_TREE"][:12]))
+          state = os.environ["STATE"]
+          want = {"base": t, "fix": f}[state]
+          rec = {"state": state, "tested": want, "base": b, "tests": t, "fix": f, "head": w, "fix_tree": f_tree, "problems": problems}
+          os.makedirs(os.environ["META"], exist_ok=True)
+          with open(os.path.join(os.environ["META"], "tree.json"), "w") as fh:
+              json.dump(rec, fh, indent=1)
+          print(json.dumps(rec, indent=1))
+          if problems:
+              print("::error title=RESULT::job=%s state=%s step=tree status=unexpected %s"
+                    % (os.environ["JOB_KEY"], state, "; ".join(problems)))
+              sys.exit(1)
+          git("checkout", "--quiet", "--detach", want)
+          print("checked out %s (%s)" % (want, state))
+      - name: SwapNet Python runtime (contrib/swapnet/requirements-tested-runtime.txt, wheels only)
+        run: |
+          python -m pip install --disable-pip-version-check --only-binary=:all: -r contrib\swapnet\requirements-tested-runtime.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -I -c "import sys, cryptography, sqlite3; from cryptography.hazmat.primitives.ciphers.aead import AESGCM; print(sys.version.split()[0], 'cryptography', cryptography.__version__)"
+      - name: vcpkg tool at the pinned commit (full clone; the manifest's builtin-baseline must be in its history)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -d /d/w/vcpkg/.git ]; then git clone --quiet --no-checkout https://github.com/microsoft/vcpkg.git 'D:\w\vcpkg'; fi
+          git -C 'D:\w\vcpkg' checkout --quiet --detach "$VCPKG_COMMIT"
+          [ "$(git -C 'D:\w\vcpkg' rev-parse HEAD)" = "$VCPKG_COMMIT" ]
+          base=$(python -c "import json; print(json.load(open('vcpkg.json'))['builtin-baseline'])")
+          git -C 'D:\w\vcpkg' cat-file -e "$base^{commit}"
+          echo "vcpkg $VCPKG_COMMIT, builtin-baseline $base"
+      - name: Bootstrap vcpkg
+        run: |
+          & 'D:\w\vcpkg\bootstrap-vcpkg.bat' -disableMetrics
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & 'D:\w\vcpkg\vcpkg.exe' version | Select-Object -First 1
+      - name: Restore the vcpkg binary cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: D:\w\vbc
+          key: vcpkg-bin-x64-windows-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json') }}-${{ github.run_id }}-${{ matrix.state }}
+          restore-keys: |
+            vcpkg-bin-x64-windows-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json') }}-
+      - name: Toolchain (x64 Visual Studio environment, cl.exe, MSBuild, CMake)
+        shell: python
+        run: |
+          import json, os, sys
+          sys.path.insert(0, r"D:\w")
+          import vs
+
+          facts = {k: vs.get(k) for k in ("VCToolsVersion", "WindowsSDKVersion", "VisualStudioVersion", "VSCMD_VER")}
+          facts["WindowsSDKVersion"] = facts["WindowsSDKVersion"].strip("\\")
+          rc, out = vs.capture(["cl"])
+          facts["cl"] = next((x.strip() for x in out.splitlines() if "Version" in x), out.strip()[:200])
+          facts["cl_path"] = vs.which("cl")
+          rc, out = vs.capture(["msbuild", "-version", "-nologo"])
+          facts["msbuild"] = out.strip().splitlines()[-1] if out.strip() else ""
+          rc, out = vs.capture(["cmake", "--version"])
+          facts["cmake"] = out.strip().splitlines()[0] if out.strip() else ""
+          with open(os.path.join(os.environ["META"], "toolchain.json"), "w") as f:
+              json.dump(facts, f, indent=1)
+          print(json.dumps(facts, indent=1))
+      - name: Configure (build-btx-windows.ps1 -BuildTests -WithoutModelNet options, cl.exe)
+        id: configure
+        timeout-minutes: 90
+        shell: python
+        env:
+          PY_EXE: ${{ steps.py.outputs.python-path }}
+        run: |
+          import os, sys
+          sys.path.insert(0, r"D:\w")
+          import vs
+
+          src = os.environ["GITHUB_WORKSPACE"]
+          bld = os.path.join(src, os.environ["BUILD_DIR"])
+          # The options of contrib/devtools/build-btx-windows.ps1 for -BuildTests -WithoutModelNet (its
+          # default triplet, x64-windows), with this runner's paths. Python3_EXECUTABLE is added: the script
+          # leaves the choice to CMake's search, which on a runner could find another interpreter first.
+          cmd = ["cmake", "-S", src, "-B", bld, "-G", "Visual Studio 17 2022", "-A", "x64",
+                 "-DCMAKE_TOOLCHAIN_FILE=D:/w/vcpkg/scripts/buildsystems/vcpkg.cmake",
+                 "-DVCPKG_TARGET_TRIPLET=x64-windows",
+                 "-DVCPKG_INSTALLED_DIR=D:/w/vi",
+                 "-DVCPKG_INSTALL_OPTIONS=--x-buildtrees-root=D:/w/vbt",
+                 "-DVCPKG_MANIFEST_NO_DEFAULT_FEATURES=ON",
+                 "-DVCPKG_MANIFEST_FEATURES=wallet;tests;zeromq",
+                 "-DBUILD_DAEMON=ON", "-DBUILD_CLI=ON", "-DBUILD_UTIL=ON", "-DBUILD_TX=ON", "-DBUILD_WALLET_TOOL=OFF",
+                 "-DBUILD_GUI=OFF", "-DBUILD_BENCH=OFF", "-DBUILD_TESTS=ON",
+                 "-DENABLE_WALLET=ON", "-DWITH_SQLITE=ON", "-DWITH_ZMQ=ON",
+                 "-DBTX_ENABLE_CUDA_EXPERIMENTAL=OFF", "-DWARN_INCOMPATIBLE_BDB=OFF",
+                 "-DWITH_MODELNET=OFF",
+                 "-DPython3_EXECUTABLE=" + os.environ["PY_EXE"].replace("\\", "/")]
+          sys.exit(vs.run("configure", cmd, os.path.join(os.environ["LOGS"], "configure.log")))
+      - name: Save the vcpkg binary cache
+        if: ${{ !cancelled() && steps.configure.outcome == 'success' }}
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: D:\w\vbc
+          key: vcpkg-bin-x64-windows-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json') }}-${{ github.run_id }}-${{ matrix.state }}
+      - name: Free the vcpkg build trees
+        if: ${{ steps.configure.outcome == 'success' }}
+        run: |
+          if (Test-Path -LiteralPath 'D:\w\vbt') { Remove-Item -LiteralPath 'D:\w\vbt' -Recurse -Force }
+          Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Name -in 'C', 'D' } |
+            ForEach-Object { '{0}: {1} GB free' -f $_.Name, [math]::Round($_.Free / 1GB) }
+      - name: The C++ compiler is MSVC cl.exe (CMake's own record)
+        shell: python
+        run: |
+          import glob, json, os, re, sys
+
+          bld = os.path.join(os.environ["GITHUB_WORKSPACE"], os.environ["BUILD_DIR"])
+          files = glob.glob(os.path.join(bld, "CMakeFiles", "*", "CMakeCXXCompiler.cmake"))
+          text = open(files[0], encoding="utf-8", errors="replace").read() if files else ""
+
+
+          def cm(name):
+              m = re.search(r'set\(%s "?([^")]*)"?\)' % re.escape(name), text)
+              return m.group(1) if m else ""
+
+
+          cache = {}
+          with open(os.path.join(bld, "CMakeCache.txt"), encoding="utf-8", errors="replace") as f:
+              for line in f:
+                  m = re.match(r"^([A-Za-z0-9_]+):[A-Z]+=(.*)$", line.rstrip("\r\n"))
+                  if m:
+                      cache[m.group(1)] = m.group(2)
+          c = {"id": cm("CMAKE_CXX_COMPILER_ID"), "version": cm("CMAKE_CXX_COMPILER_VERSION"),
+               "path": cm("CMAKE_CXX_COMPILER"), "simulate_id": cm("CMAKE_CXX_SIMULATE_ID"),
+               "arch": cm("MSVC_CXX_ARCHITECTURE_ID")}
+          for k in ("CMAKE_GENERATOR", "VCPKG_TARGET_TRIPLET", "VCPKG_MANIFEST_FEATURES", "Python3_EXECUTABLE",
+                    "OpenMP_CXX_FLAGS", "CMAKE_CXX_FLAGS", "CMAKE_CXX_FLAGS_RELEASE", "WITH_MODELNET",
+                    "ENABLE_WALLET", "BUILD_TESTS"):
+              c[k] = cache.get(k, "")
+          with open(os.path.join(os.environ["META"], "compiler.json"), "w") as f:
+              json.dump(c, f, indent=1)
+          print(json.dumps(c, indent=1))
+          if c["id"] != "MSVC" or c["simulate_id"] or not c["path"].lower().endswith("/cl.exe"):
+              print("::error title=RESULT::job=build step=compiler status=not-msvc id=%s simulate=%s path=%s"
+                    % (c["id"] or "?", c["simulate_id"] or "-", c["path"] or "?"))
+              sys.exit(1)
+      - name: Build test_btx (cmake --build --config Release --target test_btx --parallel)
+        id: build
+        timeout-minutes: 285
+        shell: python
+        run: |
+          import os, sys
+          sys.path.insert(0, r"D:\w")
+          import vs
+
+          bld = os.path.join(os.environ["GITHUB_WORKSPACE"], os.environ["BUILD_DIR"])
+          # EnforceProcessCountAcrossBuilds caps the compilers MSBuild runs at once across projects at the CPU
+          # count (the tree sets UseMultiToolTask), so 16 GB of RAM holds; it changes scheduling, not code.
+          cmd = ["cmake", "--build", bld, "--config", "Release", "--target", "test_btx", "--parallel", "--",
+                 "/p:EnforceProcessCountAcrossBuilds=true"]
+          sys.exit(vs.run("build", cmd, os.path.join(os.environ["LOGS"], "build.log")))
+      - name: Run compute_profile_tests, then each new case 5 times (one process each)
+        if: ${{ steps.build.outcome == 'success' }}
+        timeout-minutes: 120
+        shell: python
+        env:
+          EXE: ${{ github.workspace }}\build-windows-msvc\bin\Release\test_btx.exe
+        run: |
+          import json, os, re, subprocess, sys, time
+
+          # RUNS is "label=filter=count;...". Each run is its own test_btx process. With TSAN_SUPP set, each run gets
+          # its own TSan log (log_path) and every report is classified by the frames of its racing accesses:
+          # "registry" when one of them is in compute_qualification.{cpp,h}, "health" when one is in
+          # QualificationRegistry::Health()/Healthy() (the reads POSIX left unlocked; TSan does not see flock).
+          sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+          res, exe = os.environ["RES"], os.environ["EXE"]
+          work = os.path.join(res, "work")
+          os.makedirs(work, exist_ok=True)
+          supp = os.environ.get("TSAN_SUPP", "")
+          limit = int(os.environ.get("RUN_TIMEOUT", "600"))
+          ACCESS = re.compile(r"^  (?:Previous )?(?:atomic )?(?:read|write) of size", re.I)
+          FRAME = re.compile(r"^\s+#\d+ ")
+          HEALTH = re.compile(r"QualificationRegistry::Health(?:y|Locked)?\b")
+
+
+          def classify(chunk):
+              """Frames of the racing accesses (or, for reports without accesses, of every section but the
+              'Thread Tn created at' and 'Location is' ones), then the registry / health / unsymbolized flags."""
+              access, other, section = [], [], ""
+              for line in chunk.splitlines():
+                  if re.match(r"^  \S", line):
+                      section = line
+                  elif FRAME.match(line):
+                      if ACCESS.match(section):
+                          access.append(line)
+                      elif not re.match(r"^  (Thread T|Location is)", section):
+                          other.append(line)
+              frames = access or other
+              return {"registry": any("compute_qualification." in f for f in frames),
+                      "health": any(HEALTH.search(f) for f in frames),
+                      "unsymbolized": bool(frames) and all("<null>" in f for f in frames)}
+
+
+          runs = []
+          for spec in [s for s in os.environ["RUNS"].split(";") if s]:
+              label, filt, count = spec.split("=")
+              for i in range(1, int(count) + 1):
+                  name = "%s-%d" % (label, i)
+                  env = dict(os.environ)
+                  if supp:
+                      env["TSAN_OPTIONS"] = "halt_on_error=0:abort_on_error=0:second_deadlock_stack=1:suppressions=%s:log_path=%s" % (
+                          supp, os.path.join(res, "tsan-" + name))
+                  cmd = [exe, "--run_test=" + filt, "--log_level=test_suite", "--report_level=short", "--color_output=false"]
+                  print("$ " + " ".join(cmd), flush=True)
+                  t0, timed_out = time.time(), False
+                  try:
+                      p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, cwd=work, timeout=limit)
+                      rc, out = p.returncode, p.stdout
+                  except subprocess.TimeoutExpired as e:
+                      rc, out, timed_out = None, e.stdout or b"", True
+                  # Drop the "skipped because disabled" line Boost prints for every other suite.
+                  text = "\n".join(x for x in out.decode("utf-8", errors="replace").splitlines() if "is skipped because disabled" not in x)
+                  with open(os.path.join(res, name + ".log"), "w", encoding="utf-8") as fh:
+                      fh.write("$ %s\n%s" % (" ".join(cmd), text))
+                  errors = [x.strip() for x in text.splitlines() if re.search(r'error: in "', x)]
+                  rec = {"run": name, "label": label, "filter": filt, "rc": rc,
+                         "rc_hex": None if rc is None else "0x%08X" % (rc & 0xFFFFFFFF), "timed_out": timed_out,
+                         "secs": round(time.time() - t0, 1),
+                         "no_errors": bool(re.search(r'^Test module ".*" has passed|^\*\*\* No errors detected', text, re.M)),
+                         "error_count": len(errors), "errors": errors[:10]}
+                  if supp:
+                      reports = registry = health = unsym = 0
+                      summaries, health_example = [], ""
+                      for fn in sorted(os.listdir(res)):
+                          if not fn.startswith("tsan-" + name + "."):
+                              continue
+                          with open(os.path.join(res, fn), encoding="utf-8", errors="replace") as fh:
+                              chunks = fh.read().split("WARNING: ThreadSanitizer:")[1:]
+                          for c in chunks:
+                              k = classify(c)
+                              reports += 1
+                              registry += k["registry"]
+                              health += k["health"]
+                              unsym += k["unsymbolized"]
+                              if k["health"] and not health_example:
+                                  health_example = "WARNING: ThreadSanitizer:" + c.split("\nSUMMARY:")[0][:4000]
+                              m = re.search(r"SUMMARY: ThreadSanitizer: (.*)", c)
+                              tag = "[registry, health] " if k["health"] else ("[registry] " if k["registry"] else "")
+                              summaries.append(tag + (m.group(1).strip() if m else c.strip().splitlines()[0]))
+                      rec.update({"tsan_reports": reports, "tsan_registry_reports": registry, "tsan_health_reports": health,
+                                  "tsan_unsymbolized_reports": unsym, "tsan_summaries": summaries[:20],
+                                  "tsan_health_example": health_example})
+                  # TSan exits 66 when it reported something (abort_on_error=0: macOS would abort instead); the test
+                  # verdict is Boost's own line.
+                  rec["passed"] = (rec["no_errors"] and not timed_out and (rc == 0 or (bool(supp) and rc == 66)))
+                  print("[%s] rc=%s passed=%s errors=%d%s %.1f s" % (
+                      name, rec["rc_hex"], rec["passed"], len(errors),
+                      (" tsan=%d registry=%d health=%d unsymbolized=%d" % (rec["tsan_reports"], rec["tsan_registry_reports"],
+                                                                         rec["tsan_health_reports"],
+                                                                         rec["tsan_unsymbolized_reports"])) if supp else "",
+                      rec["secs"]), flush=True)
+                  runs.append(rec)
+                  # Written after every run, so a step that is cut off still leaves the runs it finished.
+                  with open(os.path.join(res, "runs.json"), "w") as fh:
+                      json.dump(runs, fh, indent=1)
+      - name: Report (RESULT annotation, step summary)
+        if: ${{ always() }}
+        shell: python
+        run: |
+          import json, os, sys
+
+          sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+          res, meta, job, state = os.environ["RES"], os.environ["META"], os.environ["JOB_KEY"], os.environ["STATE"]
+          os.makedirs(res, exist_ok=True)
+
+
+          def load(p):
+              try:
+                  with open(p, encoding="utf-8-sig") as f:
+                      return json.load(f)
+              except Exception:
+                  return None
+
+
+          def phase(name):
+              s, e = load(os.path.join(meta, name + ".start.json")), load(os.path.join(meta, name + ".json"))
+              if not e:
+                  return {"status": "did not finish" if s else "not reached"}
+              return {"status": "ok" if e["rc"] == 0 else "failed", "rc": e["rc"], "secs": e["secs"]}
+
+
+          tree = load(os.path.join(meta, "tree.json")) or {}
+          runs = load(os.path.join(res, "runs.json")) or []
+          labels = {}
+
+
+          def new_label(filt, expected):
+              return {"filter": filt, "expected": expected, "runs": 0, "passed": 0, "failed": [],
+                      "tsan_reports": 0, "tsan_registry_reports": 0, "tsan_health_reports": 0,
+                      "tsan_unsymbolized_reports": 0, "tsan_summaries": [], "tsan_health_example": ""}
+
+
+          # Every label RUNS asked for, with its expected count, so a run set cut short cannot read as complete.
+          for spec in [s for s in os.environ.get("RUNS", "").split(";") if s]:
+              label, filt, count = spec.split("=")
+              labels[label] = new_label(filt, int(count))
+          for r in runs:
+              d = labels.setdefault(r["label"], new_label(r["filter"], 0))
+              d["runs"] += 1
+              d["passed"] += bool(r["passed"])
+              if not r["passed"]:
+                  why = "timed out" if r["timed_out"] else ("exit %s" % r["rc_hex"])
+                  d["failed"].append("%s: %s; %s" % (r["run"], why, (r["errors"] or ["no Boost error line"])[0][:300]))
+              if "tsan_reports" in r:
+                  d["tsan_reports"] += r["tsan_reports"]
+                  d["tsan_registry_reports"] += r["tsan_registry_reports"]
+                  d["tsan_health_reports"] += r.get("tsan_health_reports", 0)
+                  d["tsan_unsymbolized_reports"] += r.get("tsan_unsymbolized_reports", 0)
+                  if r.get("tsan_health_example") and not d["tsan_health_example"]:
+                      d["tsan_health_example"] = r["tsan_health_example"]
+                  for s in r["tsan_summaries"]:
+                      if s not in d["tsan_summaries"] and len(d["tsan_summaries"]) < 10:
+                          d["tsan_summaries"].append(s)
+          rec = {"job": job, "state": state, "tested": tree.get("tested"), "tree": tree,
+                 "configure": phase("configure"), "build": phase("build"), "labels": labels}
+          with open(os.path.join(res, "result.json"), "w") as f:
+              json.dump(rec, f, indent=1)
+
+          short = []
+          for k, d in labels.items():
+              s = "%s=%d/%d-pass" % (k, d["passed"], d["runs"])
+              if d["runs"] < d["expected"]:
+                  s += "(of-%d-expected)" % d["expected"]
+              if "tsan" in job:
+                  s += ",tsan=%d,registry=%d,health=%d,unsymbolized=%d" % (d["tsan_reports"], d["tsan_registry_reports"],
+                                                                        d["tsan_health_reports"], d["tsan_unsymbolized_reports"])
+              short.append(s)
+          msg = "job=%s state=%s tested=%s build=%s %s" % (job, state, (tree.get("tested") or "?")[:8], rec["build"]["status"],
+                                                           " ".join(short) or "no-runs")
+          first = next((d["failed"][0] for d in labels.values() if d["failed"]), "")
+          if first:
+              msg += " | first failure: " + first
+          print("::notice title=RESULT::%s" % msg.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
+          md = ["## %s, %s (tested %s)" % (job, state, (tree.get("tested") or "?")[:12]), "",
+                "Configure: %s. Build: %s." % (rec["configure"]["status"], rec["build"]["status"]), "",
+                "| Run | Filter | Passed | TSan reports (registry, Health/Healthy, unsymbolized) |", "|---|---|---|---|"]
+          for k, d in labels.items():
+              md.append("| %s | `%s` | %d of %d%s | %s |" % (k, d["filter"], d["passed"], d["runs"],
+                        " (%d expected)" % d["expected"] if d["runs"] < d["expected"] else "",
+                        "%d (%d, %d, %d)" % (d["tsan_reports"], d["tsan_registry_reports"], d["tsan_health_reports"],
+                                              d["tsan_unsymbolized_reports"]) if "tsan" in job else "-"))
+          md.append("")
+          for k, d in labels.items():
+              md += ["- %s: %s" % (k, x) for x in d["failed"]]
+              md += ["- %s TSan: %s" % (k, x) for x in d["tsan_summaries"]]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write("\n".join(md) + "\n")
+          print("\n".join(md))
+      - name: Upload results and logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: result-windows-${{ matrix.state }}
+          path: |
+            D:\w\res
+            D:\w\meta
+            D:\w\logs
+          retention-days: 30
+          overwrite: true
+          if-no-files-found: warn
+
+  linux-tsan:
+    name: linux-tsan ${{ matrix.state }}
+    if: ${{ github.repository_owner != 'btxchain' && github.ref_name == 'ci-qual-lock-885438ba' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        state: [base, fix]
+    defaults:
+      run:
+        shell: bash
+    env:
+      STATE: ${{ matrix.state }}
+      JOB_KEY: linux-tsan
+      BUILD_DIR: build-tsan
+      META: /home/runner/ql/meta
+      RES: /home/runner/ql/res
+      RUNS: "suite=compute_profile_tests=1;threads=compute_profile_tests/qualification_redeems_once_across_threads=5;instances=compute_profile_tests/qualification_redeems_once_across_instances=5"
+      RUN_TIMEOUT: "600"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          fetch-depth: 4
+      - name: The tested trees (885438ba, tests, fix = the PR tree, this file); check out this job's state
+        shell: python3 {0}
+        run: |
+          import json, os, subprocess, sys
+
+
+          def git(*a):
+              return subprocess.run(["git", *a], capture_output=True, text=True, check=True).stdout.strip()
+
+
+          def names(a, b):
+              return sorted(git("diff", "--name-only", a, b).splitlines())
+
+
+          # HEAD is this file's commit; below it the fix, the tests, and 885438ba.
+          w, f, t, b = (git("rev-parse", "HEAD" + "^" * i) for i in range(4))
+          problems = []
+          if b != os.environ["BTX_BASE"]:
+              problems.append("base is %s" % b[:12])
+          if names(b, t) != ["src/test/compute_profile_tests.cpp"]:
+              problems.append("the test commit changes %s" % ",".join(names(b, t)))
+          if names(t, f) != ["src/matmul/compute_qualification.cpp", "src/matmul/compute_qualification.h"]:
+              problems.append("the fix commit changes %s" % ",".join(names(t, f)))
+          if names(f, w) != [os.environ["WORKFLOW_FILE"]]:
+              problems.append("the workflow commit changes %s" % ",".join(names(f, w)))
+          for c in (w, f, t):
+              if len(git("rev-list", "--parents", "-n", "1", c).split()) != 2:
+                  problems.append("%s is not a one-parent commit" % c[:12])
+          f_tree = git("rev-parse", f + "^{tree}")
+          if f_tree != os.environ["PR_TREE"]:
+              problems.append("the fix tree is %s, not the PR commit's %s" % (f_tree[:12], os.environ["PR_TREE"][:12]))
+          state = os.environ["STATE"]
+          want = {"base": t, "fix": f}[state]
+          rec = {"state": state, "tested": want, "base": b, "tests": t, "fix": f, "head": w, "fix_tree": f_tree, "problems": problems}
+          os.makedirs(os.environ["META"], exist_ok=True)
+          with open(os.path.join(os.environ["META"], "tree.json"), "w") as fh:
+              json.dump(rec, fh, indent=1)
+          print(json.dumps(rec, indent=1))
+          if problems:
+              print("::error title=RESULT::job=%s state=%s step=tree status=unexpected %s"
+                    % (os.environ["JOB_KEY"], state, "; ".join(problems)))
+              sys.exit(1)
+          git("checkout", "--quiet", "--detach", want)
+          print("checked out %s (%s)" % (want, state))
+      - name: Packages (Ubuntu 24.04)
+        run: |
+          mkdir -p "$META" "$RES"
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends build-essential cmake ninja-build pkgconf python3 python3-dev \
+            python3-cryptography libevent-dev libboost-dev libsqlite3-dev clang-18 llvm-18 libclang-rt-18-dev
+          # TSan symbolizes through llvm-symbolizer on PATH; llvm-18 installs it unversioned only here.
+          echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
+          /usr/lib/llvm-18/bin/llvm-symbolizer --version | head -2
+          /usr/bin/python3 -I -c "import sys, cryptography, sqlite3; from cryptography.hazmat.primitives.ciphers.aead import AESGCM; print(sys.version.split()[0], 'cryptography', cryptography.__version__)"
+          clang++-18 --version | head -1
+      - name: Configure (clang 18, -DSANITIZERS=thread, RelWithDebInfo, ModelNet and wallet off)
+        run: |
+          echo '{}' > "$META/configure.start.json"
+          t0=$(date +%s)
+          CC=clang-18 CXX=clang++-18 cmake -S . -B "$BUILD_DIR" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DSANITIZERS=thread \
+            -DWITH_MODELNET=OFF -DENABLE_WALLET=OFF -DBUILD_GUI=OFF -DBUILD_DAEMON=OFF -DBUILD_CLI=OFF -DBUILD_TX=OFF \
+            -DBUILD_UTIL=OFF -DBUILD_BENCH=OFF -DBUILD_FUZZ_BINARY=OFF -DWITH_ZMQ=OFF -DWITH_USDT=OFF -DWITH_MINIUPNPC=OFF \
+            -DWITH_CCACHE=OFF -DBUILD_KERNEL_LIB=OFF -DBUILD_UTIL_CHAINSTATE=OFF -DENABLE_EXTERNAL_SIGNER=OFF \
+            -DBTX_ENABLE_CUDA_EXPERIMENTAL=OFF -DPython3_EXECUTABLE=/usr/bin/python3 > "$RES/configure.log" 2>&1 && rc=0 || rc=$?
+          echo "{\"name\": \"configure\", \"rc\": $rc, \"secs\": $(( $(date +%s) - t0 ))}" > "$META/configure.json"
+          tail -40 "$RES/configure.log"
+          exit $rc
+      - name: Build test_btx (ninja -j4)
+        id: build
+        timeout-minutes: 240
+        run: |
+          echo '{}' > "$META/build.start.json"
+          t0=$(date +%s)
+          ninja -C "$BUILD_DIR" -j4 test_btx > "$RES/build.log" 2>&1 && rc=0 || rc=$?
+          echo "{\"name\": \"build\", \"rc\": $rc, \"secs\": $(( $(date +%s) - t0 ))}" > "$META/build.json"
+          grep -E "warning: .*thread-safety|error:" "$RES/build.log" | head -20 || true
+          tail -5 "$RES/build.log"
+          exit $rc
+      - name: Lower the mmap randomness ThreadSanitizer needs on this kernel
+        if: ${{ steps.build.outcome == 'success' }}
+        run: sudo sysctl -w vm.mmap_rnd_bits=28
+      - name: Run compute_profile_tests, then each new case 5 times (TSan log per run)
+        if: ${{ steps.build.outcome == 'success' }}
+        timeout-minutes: 120
+        shell: python3 {0}
+        env:
+          EXE: ${{ github.workspace }}/build-tsan/bin/test_btx
+          TSAN_SUPP: ${{ github.workspace }}/test/sanitizer_suppressions/tsan
+        run: |
+          import json, os, re, subprocess, sys, time
+
+          # RUNS is "label=filter=count;...". Each run is its own test_btx process. With TSAN_SUPP set, each run gets
+          # its own TSan log (log_path) and every report is classified by the frames of its racing accesses:
+          # "registry" when one of them is in compute_qualification.{cpp,h}, "health" when one is in
+          # QualificationRegistry::Health()/Healthy() (the reads POSIX left unlocked; TSan does not see flock).
+          sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+          res, exe = os.environ["RES"], os.environ["EXE"]
+          work = os.path.join(res, "work")
+          os.makedirs(work, exist_ok=True)
+          supp = os.environ.get("TSAN_SUPP", "")
+          limit = int(os.environ.get("RUN_TIMEOUT", "600"))
+          ACCESS = re.compile(r"^  (?:Previous )?(?:atomic )?(?:read|write) of size", re.I)
+          FRAME = re.compile(r"^\s+#\d+ ")
+          HEALTH = re.compile(r"QualificationRegistry::Health(?:y|Locked)?\b")
+
+
+          def classify(chunk):
+              """Frames of the racing accesses (or, for reports without accesses, of every section but the
+              'Thread Tn created at' and 'Location is' ones), then the registry / health / unsymbolized flags."""
+              access, other, section = [], [], ""
+              for line in chunk.splitlines():
+                  if re.match(r"^  \S", line):
+                      section = line
+                  elif FRAME.match(line):
+                      if ACCESS.match(section):
+                          access.append(line)
+                      elif not re.match(r"^  (Thread T|Location is)", section):
+                          other.append(line)
+              frames = access or other
+              return {"registry": any("compute_qualification." in f for f in frames),
+                      "health": any(HEALTH.search(f) for f in frames),
+                      "unsymbolized": bool(frames) and all("<null>" in f for f in frames)}
+
+
+          runs = []
+          for spec in [s for s in os.environ["RUNS"].split(";") if s]:
+              label, filt, count = spec.split("=")
+              for i in range(1, int(count) + 1):
+                  name = "%s-%d" % (label, i)
+                  env = dict(os.environ)
+                  if supp:
+                      env["TSAN_OPTIONS"] = "halt_on_error=0:abort_on_error=0:second_deadlock_stack=1:suppressions=%s:log_path=%s" % (
+                          supp, os.path.join(res, "tsan-" + name))
+                  cmd = [exe, "--run_test=" + filt, "--log_level=test_suite", "--report_level=short", "--color_output=false"]
+                  print("$ " + " ".join(cmd), flush=True)
+                  t0, timed_out = time.time(), False
+                  try:
+                      p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, cwd=work, timeout=limit)
+                      rc, out = p.returncode, p.stdout
+                  except subprocess.TimeoutExpired as e:
+                      rc, out, timed_out = None, e.stdout or b"", True
+                  # Drop the "skipped because disabled" line Boost prints for every other suite.
+                  text = "\n".join(x for x in out.decode("utf-8", errors="replace").splitlines() if "is skipped because disabled" not in x)
+                  with open(os.path.join(res, name + ".log"), "w", encoding="utf-8") as fh:
+                      fh.write("$ %s\n%s" % (" ".join(cmd), text))
+                  errors = [x.strip() for x in text.splitlines() if re.search(r'error: in "', x)]
+                  rec = {"run": name, "label": label, "filter": filt, "rc": rc,
+                         "rc_hex": None if rc is None else "0x%08X" % (rc & 0xFFFFFFFF), "timed_out": timed_out,
+                         "secs": round(time.time() - t0, 1),
+                         "no_errors": bool(re.search(r'^Test module ".*" has passed|^\*\*\* No errors detected', text, re.M)),
+                         "error_count": len(errors), "errors": errors[:10]}
+                  if supp:
+                      reports = registry = health = unsym = 0
+                      summaries, health_example = [], ""
+                      for fn in sorted(os.listdir(res)):
+                          if not fn.startswith("tsan-" + name + "."):
+                              continue
+                          with open(os.path.join(res, fn), encoding="utf-8", errors="replace") as fh:
+                              chunks = fh.read().split("WARNING: ThreadSanitizer:")[1:]
+                          for c in chunks:
+                              k = classify(c)
+                              reports += 1
+                              registry += k["registry"]
+                              health += k["health"]
+                              unsym += k["unsymbolized"]
+                              if k["health"] and not health_example:
+                                  health_example = "WARNING: ThreadSanitizer:" + c.split("\nSUMMARY:")[0][:4000]
+                              m = re.search(r"SUMMARY: ThreadSanitizer: (.*)", c)
+                              tag = "[registry, health] " if k["health"] else ("[registry] " if k["registry"] else "")
+                              summaries.append(tag + (m.group(1).strip() if m else c.strip().splitlines()[0]))
+                      rec.update({"tsan_reports": reports, "tsan_registry_reports": registry, "tsan_health_reports": health,
+                                  "tsan_unsymbolized_reports": unsym, "tsan_summaries": summaries[:20],
+                                  "tsan_health_example": health_example})
+                  # TSan exits 66 when it reported something (abort_on_error=0: macOS would abort instead); the test
+                  # verdict is Boost's own line.
+                  rec["passed"] = (rec["no_errors"] and not timed_out and (rc == 0 or (bool(supp) and rc == 66)))
+                  print("[%s] rc=%s passed=%s errors=%d%s %.1f s" % (
+                      name, rec["rc_hex"], rec["passed"], len(errors),
+                      (" tsan=%d registry=%d health=%d unsymbolized=%d" % (rec["tsan_reports"], rec["tsan_registry_reports"],
+                                                                         rec["tsan_health_reports"],
+                                                                         rec["tsan_unsymbolized_reports"])) if supp else "",
+                      rec["secs"]), flush=True)
+                  runs.append(rec)
+                  # Written after every run, so a step that is cut off still leaves the runs it finished.
+                  with open(os.path.join(res, "runs.json"), "w") as fh:
+                      json.dump(runs, fh, indent=1)
+      - name: Report (RESULT annotation, step summary)
+        if: ${{ always() }}
+        shell: python3 {0}
+        run: |
+          import json, os, sys
+
+          sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+          res, meta, job, state = os.environ["RES"], os.environ["META"], os.environ["JOB_KEY"], os.environ["STATE"]
+          os.makedirs(res, exist_ok=True)
+
+
+          def load(p):
+              try:
+                  with open(p, encoding="utf-8-sig") as f:
+                      return json.load(f)
+              except Exception:
+                  return None
+
+
+          def phase(name):
+              s, e = load(os.path.join(meta, name + ".start.json")), load(os.path.join(meta, name + ".json"))
+              if not e:
+                  return {"status": "did not finish" if s else "not reached"}
+              return {"status": "ok" if e["rc"] == 0 else "failed", "rc": e["rc"], "secs": e["secs"]}
+
+
+          tree = load(os.path.join(meta, "tree.json")) or {}
+          runs = load(os.path.join(res, "runs.json")) or []
+          labels = {}
+
+
+          def new_label(filt, expected):
+              return {"filter": filt, "expected": expected, "runs": 0, "passed": 0, "failed": [],
+                      "tsan_reports": 0, "tsan_registry_reports": 0, "tsan_health_reports": 0,
+                      "tsan_unsymbolized_reports": 0, "tsan_summaries": [], "tsan_health_example": ""}
+
+
+          # Every label RUNS asked for, with its expected count, so a run set cut short cannot read as complete.
+          for spec in [s for s in os.environ.get("RUNS", "").split(";") if s]:
+              label, filt, count = spec.split("=")
+              labels[label] = new_label(filt, int(count))
+          for r in runs:
+              d = labels.setdefault(r["label"], new_label(r["filter"], 0))
+              d["runs"] += 1
+              d["passed"] += bool(r["passed"])
+              if not r["passed"]:
+                  why = "timed out" if r["timed_out"] else ("exit %s" % r["rc_hex"])
+                  d["failed"].append("%s: %s; %s" % (r["run"], why, (r["errors"] or ["no Boost error line"])[0][:300]))
+              if "tsan_reports" in r:
+                  d["tsan_reports"] += r["tsan_reports"]
+                  d["tsan_registry_reports"] += r["tsan_registry_reports"]
+                  d["tsan_health_reports"] += r.get("tsan_health_reports", 0)
+                  d["tsan_unsymbolized_reports"] += r.get("tsan_unsymbolized_reports", 0)
+                  if r.get("tsan_health_example") and not d["tsan_health_example"]:
+                      d["tsan_health_example"] = r["tsan_health_example"]
+                  for s in r["tsan_summaries"]:
+                      if s not in d["tsan_summaries"] and len(d["tsan_summaries"]) < 10:
+                          d["tsan_summaries"].append(s)
+          rec = {"job": job, "state": state, "tested": tree.get("tested"), "tree": tree,
+                 "configure": phase("configure"), "build": phase("build"), "labels": labels}
+          with open(os.path.join(res, "result.json"), "w") as f:
+              json.dump(rec, f, indent=1)
+
+          short = []
+          for k, d in labels.items():
+              s = "%s=%d/%d-pass" % (k, d["passed"], d["runs"])
+              if d["runs"] < d["expected"]:
+                  s += "(of-%d-expected)" % d["expected"]
+              if "tsan" in job:
+                  s += ",tsan=%d,registry=%d,health=%d,unsymbolized=%d" % (d["tsan_reports"], d["tsan_registry_reports"],
+                                                                        d["tsan_health_reports"], d["tsan_unsymbolized_reports"])
+              short.append(s)
+          msg = "job=%s state=%s tested=%s build=%s %s" % (job, state, (tree.get("tested") or "?")[:8], rec["build"]["status"],
+                                                           " ".join(short) or "no-runs")
+          first = next((d["failed"][0] for d in labels.values() if d["failed"]), "")
+          if first:
+              msg += " | first failure: " + first
+          print("::notice title=RESULT::%s" % msg.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
+          md = ["## %s, %s (tested %s)" % (job, state, (tree.get("tested") or "?")[:12]), "",
+                "Configure: %s. Build: %s." % (rec["configure"]["status"], rec["build"]["status"]), "",
+                "| Run | Filter | Passed | TSan reports (registry, Health/Healthy, unsymbolized) |", "|---|---|---|---|"]
+          for k, d in labels.items():
+              md.append("| %s | `%s` | %d of %d%s | %s |" % (k, d["filter"], d["passed"], d["runs"],
+                        " (%d expected)" % d["expected"] if d["runs"] < d["expected"] else "",
+                        "%d (%d, %d, %d)" % (d["tsan_reports"], d["tsan_registry_reports"], d["tsan_health_reports"],
+                                              d["tsan_unsymbolized_reports"]) if "tsan" in job else "-"))
+          md.append("")
+          for k, d in labels.items():
+              md += ["- %s: %s" % (k, x) for x in d["failed"]]
+              md += ["- %s TSan: %s" % (k, x) for x in d["tsan_summaries"]]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write("\n".join(md) + "\n")
+          print("\n".join(md))
+      - name: Upload results and logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: result-linux-tsan-${{ matrix.state }}
+          path: |
+            /home/runner/ql/res
+            /home/runner/ql/meta
+          retention-days: 30
+          overwrite: true
+          if-no-files-found: warn
+
+  linux-modelnet:
+    name: linux-modelnet ${{ matrix.state }}
+    if: ${{ github.repository_owner != 'btxchain' && github.ref_name == 'ci-qual-lock-885438ba' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        state: [base, fix]
+    defaults:
+      run:
+        shell: bash
+    env:
+      STATE: ${{ matrix.state }}
+      JOB_KEY: linux-modelnet
+      BUILD_DIR: build-modelnet
+      META: /home/runner/ql/meta
+      RES: /home/runner/ql/res
+      OSSL: /home/runner/ql/openssl-3.5
+      OSSL_VER: "3.5.4"
+      RUNS: "profile=compute_profile_tests=1;economy=compute_economy_tests=1;economy_review=compute_economy_review_tests=1;pwc_review=pwc_v03414_review_tests=1"
+      RUN_TIMEOUT: "3000"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          fetch-depth: 4
+      - name: The tested trees (885438ba, tests, fix = the PR tree, this file); check out this job's state
+        shell: python3 {0}
+        run: |
+          import json, os, subprocess, sys
+
+
+          def git(*a):
+              return subprocess.run(["git", *a], capture_output=True, text=True, check=True).stdout.strip()
+
+
+          def names(a, b):
+              return sorted(git("diff", "--name-only", a, b).splitlines())
+
+
+          # HEAD is this file's commit; below it the fix, the tests, and 885438ba.
+          w, f, t, b = (git("rev-parse", "HEAD" + "^" * i) for i in range(4))
+          problems = []
+          if b != os.environ["BTX_BASE"]:
+              problems.append("base is %s" % b[:12])
+          if names(b, t) != ["src/test/compute_profile_tests.cpp"]:
+              problems.append("the test commit changes %s" % ",".join(names(b, t)))
+          if names(t, f) != ["src/matmul/compute_qualification.cpp", "src/matmul/compute_qualification.h"]:
+              problems.append("the fix commit changes %s" % ",".join(names(t, f)))
+          if names(f, w) != [os.environ["WORKFLOW_FILE"]]:
+              problems.append("the workflow commit changes %s" % ",".join(names(f, w)))
+          for c in (w, f, t):
+              if len(git("rev-list", "--parents", "-n", "1", c).split()) != 2:
+                  problems.append("%s is not a one-parent commit" % c[:12])
+          f_tree = git("rev-parse", f + "^{tree}")
+          if f_tree != os.environ["PR_TREE"]:
+              problems.append("the fix tree is %s, not the PR commit's %s" % (f_tree[:12], os.environ["PR_TREE"][:12]))
+          state = os.environ["STATE"]
+          want = {"base": t, "fix": f}[state]
+          rec = {"state": state, "tested": want, "base": b, "tests": t, "fix": f, "head": w, "fix_tree": f_tree, "problems": problems}
+          os.makedirs(os.environ["META"], exist_ok=True)
+          with open(os.path.join(os.environ["META"], "tree.json"), "w") as fh:
+              json.dump(rec, fh, indent=1)
+          print(json.dumps(rec, indent=1))
+          if problems:
+              print("::error title=RESULT::job=%s state=%s step=tree status=unexpected %s"
+                    % (os.environ["JOB_KEY"], state, "; ".join(problems)))
+              sys.exit(1)
+          git("checkout", "--quiet", "--detach", want)
+          print("checked out %s (%s)" % (want, state))
+      - name: Disk space (remove preinstalled SDKs this job does not use)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h / | tail -1
+      - name: Packages (Ubuntu 24.04)
+        run: |
+          mkdir -p "$META" "$RES"
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends build-essential cmake ninja-build pkgconf python3 python3-dev \
+            python3-cryptography libevent-dev libboost-dev libsqlite3-dev curl ca-certificates perl
+          /usr/bin/python3 -I -c "import sys, cryptography, sqlite3; from cryptography.hazmat.primitives.ciphers.aead import AESGCM; print(sys.version.split()[0], 'cryptography', cryptography.__version__)"
+          g++ --version | head -1
+      - name: OpenSSL 3.5.4 static (release tarball, checked against its .sha256)
+        run: |
+          mkdir -p /home/runner/ql/src-ossl && cd /home/runner/ql/src-ossl
+          base="https://github.com/openssl/openssl/releases/download/openssl-$OSSL_VER"
+          curl -fsSL --retry 3 --max-time 300 -O "$base/openssl-$OSSL_VER.tar.gz"
+          curl -fsSL --retry 3 --max-time 300 -O "$base/openssl-$OSSL_VER.tar.gz.sha256"
+          want=$(cut -d' ' -f1 "openssl-$OSSL_VER.tar.gz.sha256"); got=$(sha256sum "openssl-$OSSL_VER.tar.gz" | cut -d' ' -f1)
+          echo "sha256 $got"; [ -n "$want" ] && [ "$want" = "$got" ]
+          tar xzf "openssl-$OSSL_VER.tar.gz" && cd "openssl-$OSSL_VER"
+          ./Configure --prefix="$OSSL" --libdir=lib no-shared no-tests no-docs -fPIC > "$RES/openssl.log" 2>&1
+          make -j4 >> "$RES/openssl.log" 2>&1 && make install_sw >> "$RES/openssl.log" 2>&1
+          "$OSSL/bin/openssl" version
+      - name: Configure (GCC, Release, ModelNet on, wallet on)
+        run: |
+          echo '{}' > "$META/configure.start.json"
+          t0=$(date +%s)
+          cmake -S . -B "$BUILD_DIR" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON -DENABLE_WALLET=ON \
+            -DWITH_MODELNET=ON -DWITH_ZMQ=OFF -DBUILD_GUI=OFF -DBUILD_BENCH=OFF -DBUILD_FUZZ_BINARY=OFF \
+            -DBTX_ENABLE_CUDA_EXPERIMENTAL=OFF -DOPENSSL_ROOT_DIR="$OSSL" -DOPENSSL_USE_STATIC_LIBS=ON \
+            -DPython3_EXECUTABLE=/usr/bin/python3 > "$RES/configure.log" 2>&1 && rc=0 || rc=$?
+          echo "{\"name\": \"configure\", \"rc\": $rc, \"secs\": $(( $(date +%s) - t0 ))}" > "$META/configure.json"
+          tail -40 "$RES/configure.log"
+          exit $rc
+      - name: Build test_btx (ninja -j4)
+        id: build
+        timeout-minutes: 300
+        run: |
+          echo '{}' > "$META/build.start.json"
+          t0=$(date +%s)
+          ninja -C "$BUILD_DIR" -j4 test_btx > "$RES/build.log" 2>&1 && rc=0 || rc=$?
+          echo "{\"name\": \"build\", \"rc\": $rc, \"secs\": $(( $(date +%s) - t0 ))}" > "$META/build.json"
+          grep -E "error:" "$RES/build.log" | head -20 || true
+          tail -5 "$RES/build.log"
+          exit $rc
+      - name: Run the four suites that use the registry (one process each)
+        if: ${{ steps.build.outcome == 'success' }}
+        timeout-minutes: 240
+        shell: python3 {0}
+        env:
+          EXE: ${{ github.workspace }}/build-modelnet/bin/test_btx
+        run: |
+          import json, os, re, subprocess, sys, time
+
+          # RUNS is "label=filter=count;...". Each run is its own test_btx process. With TSAN_SUPP set, each run gets
+          # its own TSan log (log_path) and every report is classified by the frames of its racing accesses:
+          # "registry" when one of them is in compute_qualification.{cpp,h}, "health" when one is in
+          # QualificationRegistry::Health()/Healthy() (the reads POSIX left unlocked; TSan does not see flock).
+          sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+          res, exe = os.environ["RES"], os.environ["EXE"]
+          work = os.path.join(res, "work")
+          os.makedirs(work, exist_ok=True)
+          supp = os.environ.get("TSAN_SUPP", "")
+          limit = int(os.environ.get("RUN_TIMEOUT", "600"))
+          ACCESS = re.compile(r"^  (?:Previous )?(?:atomic )?(?:read|write) of size", re.I)
+          FRAME = re.compile(r"^\s+#\d+ ")
+          HEALTH = re.compile(r"QualificationRegistry::Health(?:y|Locked)?\b")
+
+
+          def classify(chunk):
+              """Frames of the racing accesses (or, for reports without accesses, of every section but the
+              'Thread Tn created at' and 'Location is' ones), then the registry / health / unsymbolized flags."""
+              access, other, section = [], [], ""
+              for line in chunk.splitlines():
+                  if re.match(r"^  \S", line):
+                      section = line
+                  elif FRAME.match(line):
+                      if ACCESS.match(section):
+                          access.append(line)
+                      elif not re.match(r"^  (Thread T|Location is)", section):
+                          other.append(line)
+              frames = access or other
+              return {"registry": any("compute_qualification." in f for f in frames),
+                      "health": any(HEALTH.search(f) for f in frames),
+                      "unsymbolized": bool(frames) and all("<null>" in f for f in frames)}
+
+
+          runs = []
+          for spec in [s for s in os.environ["RUNS"].split(";") if s]:
+              label, filt, count = spec.split("=")
+              for i in range(1, int(count) + 1):
+                  name = "%s-%d" % (label, i)
+                  env = dict(os.environ)
+                  if supp:
+                      env["TSAN_OPTIONS"] = "halt_on_error=0:abort_on_error=0:second_deadlock_stack=1:suppressions=%s:log_path=%s" % (
+                          supp, os.path.join(res, "tsan-" + name))
+                  cmd = [exe, "--run_test=" + filt, "--log_level=test_suite", "--report_level=short", "--color_output=false"]
+                  print("$ " + " ".join(cmd), flush=True)
+                  t0, timed_out = time.time(), False
+                  try:
+                      p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, cwd=work, timeout=limit)
+                      rc, out = p.returncode, p.stdout
+                  except subprocess.TimeoutExpired as e:
+                      rc, out, timed_out = None, e.stdout or b"", True
+                  # Drop the "skipped because disabled" line Boost prints for every other suite.
+                  text = "\n".join(x for x in out.decode("utf-8", errors="replace").splitlines() if "is skipped because disabled" not in x)
+                  with open(os.path.join(res, name + ".log"), "w", encoding="utf-8") as fh:
+                      fh.write("$ %s\n%s" % (" ".join(cmd), text))
+                  errors = [x.strip() for x in text.splitlines() if re.search(r'error: in "', x)]
+                  rec = {"run": name, "label": label, "filter": filt, "rc": rc,
+                         "rc_hex": None if rc is None else "0x%08X" % (rc & 0xFFFFFFFF), "timed_out": timed_out,
+                         "secs": round(time.time() - t0, 1),
+                         "no_errors": bool(re.search(r'^Test module ".*" has passed|^\*\*\* No errors detected', text, re.M)),
+                         "error_count": len(errors), "errors": errors[:10]}
+                  if supp:
+                      reports = registry = health = unsym = 0
+                      summaries, health_example = [], ""
+                      for fn in sorted(os.listdir(res)):
+                          if not fn.startswith("tsan-" + name + "."):
+                              continue
+                          with open(os.path.join(res, fn), encoding="utf-8", errors="replace") as fh:
+                              chunks = fh.read().split("WARNING: ThreadSanitizer:")[1:]
+                          for c in chunks:
+                              k = classify(c)
+                              reports += 1
+                              registry += k["registry"]
+                              health += k["health"]
+                              unsym += k["unsymbolized"]
+                              if k["health"] and not health_example:
+                                  health_example = "WARNING: ThreadSanitizer:" + c.split("\nSUMMARY:")[0][:4000]
+                              m = re.search(r"SUMMARY: ThreadSanitizer: (.*)", c)
+                              tag = "[registry, health] " if k["health"] else ("[registry] " if k["registry"] else "")
+                              summaries.append(tag + (m.group(1).strip() if m else c.strip().splitlines()[0]))
+                      rec.update({"tsan_reports": reports, "tsan_registry_reports": registry, "tsan_health_reports": health,
+                                  "tsan_unsymbolized_reports": unsym, "tsan_summaries": summaries[:20],
+                                  "tsan_health_example": health_example})
+                  # TSan exits 66 when it reported something (abort_on_error=0: macOS would abort instead); the test
+                  # verdict is Boost's own line.
+                  rec["passed"] = (rec["no_errors"] and not timed_out and (rc == 0 or (bool(supp) and rc == 66)))
+                  print("[%s] rc=%s passed=%s errors=%d%s %.1f s" % (
+                      name, rec["rc_hex"], rec["passed"], len(errors),
+                      (" tsan=%d registry=%d health=%d unsymbolized=%d" % (rec["tsan_reports"], rec["tsan_registry_reports"],
+                                                                         rec["tsan_health_reports"],
+                                                                         rec["tsan_unsymbolized_reports"])) if supp else "",
+                      rec["secs"]), flush=True)
+                  runs.append(rec)
+                  # Written after every run, so a step that is cut off still leaves the runs it finished.
+                  with open(os.path.join(res, "runs.json"), "w") as fh:
+                      json.dump(runs, fh, indent=1)
+      - name: Report (RESULT annotation, step summary)
+        if: ${{ always() }}
+        shell: python3 {0}
+        run: |
+          import json, os, sys
+
+          sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+          res, meta, job, state = os.environ["RES"], os.environ["META"], os.environ["JOB_KEY"], os.environ["STATE"]
+          os.makedirs(res, exist_ok=True)
+
+
+          def load(p):
+              try:
+                  with open(p, encoding="utf-8-sig") as f:
+                      return json.load(f)
+              except Exception:
+                  return None
+
+
+          def phase(name):
+              s, e = load(os.path.join(meta, name + ".start.json")), load(os.path.join(meta, name + ".json"))
+              if not e:
+                  return {"status": "did not finish" if s else "not reached"}
+              return {"status": "ok" if e["rc"] == 0 else "failed", "rc": e["rc"], "secs": e["secs"]}
+
+
+          tree = load(os.path.join(meta, "tree.json")) or {}
+          runs = load(os.path.join(res, "runs.json")) or []
+          labels = {}
+
+
+          def new_label(filt, expected):
+              return {"filter": filt, "expected": expected, "runs": 0, "passed": 0, "failed": [],
+                      "tsan_reports": 0, "tsan_registry_reports": 0, "tsan_health_reports": 0,
+                      "tsan_unsymbolized_reports": 0, "tsan_summaries": [], "tsan_health_example": ""}
+
+
+          # Every label RUNS asked for, with its expected count, so a run set cut short cannot read as complete.
+          for spec in [s for s in os.environ.get("RUNS", "").split(";") if s]:
+              label, filt, count = spec.split("=")
+              labels[label] = new_label(filt, int(count))
+          for r in runs:
+              d = labels.setdefault(r["label"], new_label(r["filter"], 0))
+              d["runs"] += 1
+              d["passed"] += bool(r["passed"])
+              if not r["passed"]:
+                  why = "timed out" if r["timed_out"] else ("exit %s" % r["rc_hex"])
+                  d["failed"].append("%s: %s; %s" % (r["run"], why, (r["errors"] or ["no Boost error line"])[0][:300]))
+              if "tsan_reports" in r:
+                  d["tsan_reports"] += r["tsan_reports"]
+                  d["tsan_registry_reports"] += r["tsan_registry_reports"]
+                  d["tsan_health_reports"] += r.get("tsan_health_reports", 0)
+                  d["tsan_unsymbolized_reports"] += r.get("tsan_unsymbolized_reports", 0)
+                  if r.get("tsan_health_example") and not d["tsan_health_example"]:
+                      d["tsan_health_example"] = r["tsan_health_example"]
+                  for s in r["tsan_summaries"]:
+                      if s not in d["tsan_summaries"] and len(d["tsan_summaries"]) < 10:
+                          d["tsan_summaries"].append(s)
+          rec = {"job": job, "state": state, "tested": tree.get("tested"), "tree": tree,
+                 "configure": phase("configure"), "build": phase("build"), "labels": labels}
+          with open(os.path.join(res, "result.json"), "w") as f:
+              json.dump(rec, f, indent=1)
+
+          short = []
+          for k, d in labels.items():
+              s = "%s=%d/%d-pass" % (k, d["passed"], d["runs"])
+              if d["runs"] < d["expected"]:
+                  s += "(of-%d-expected)" % d["expected"]
+              if "tsan" in job:
+                  s += ",tsan=%d,registry=%d,health=%d,unsymbolized=%d" % (d["tsan_reports"], d["tsan_registry_reports"],
+                                                                        d["tsan_health_reports"], d["tsan_unsymbolized_reports"])
+              short.append(s)
+          msg = "job=%s state=%s tested=%s build=%s %s" % (job, state, (tree.get("tested") or "?")[:8], rec["build"]["status"],
+                                                           " ".join(short) or "no-runs")
+          first = next((d["failed"][0] for d in labels.values() if d["failed"]), "")
+          if first:
+              msg += " | first failure: " + first
+          print("::notice title=RESULT::%s" % msg.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
+          md = ["## %s, %s (tested %s)" % (job, state, (tree.get("tested") or "?")[:12]), "",
+                "Configure: %s. Build: %s." % (rec["configure"]["status"], rec["build"]["status"]), "",
+                "| Run | Filter | Passed | TSan reports (registry, Health/Healthy, unsymbolized) |", "|---|---|---|---|"]
+          for k, d in labels.items():
+              md.append("| %s | `%s` | %d of %d%s | %s |" % (k, d["filter"], d["passed"], d["runs"],
+                        " (%d expected)" % d["expected"] if d["runs"] < d["expected"] else "",
+                        "%d (%d, %d, %d)" % (d["tsan_reports"], d["tsan_registry_reports"], d["tsan_health_reports"],
+                                              d["tsan_unsymbolized_reports"]) if "tsan" in job else "-"))
+          md.append("")
+          for k, d in labels.items():
+              md += ["- %s: %s" % (k, x) for x in d["failed"]]
+              md += ["- %s TSan: %s" % (k, x) for x in d["tsan_summaries"]]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write("\n".join(md) + "\n")
+          print("\n".join(md))
+      - name: Upload results and logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: result-linux-modelnet-${{ matrix.state }}
+          path: |
+            /home/runner/ql/res
+            /home/runner/ql/meta
+          retention-days: 30
+          overwrite: true
+          if-no-files-found: warn
+
+  summary:
+    name: summary
+    needs: [windows, linux-tsan, linux-modelnet]
+    if: ${{ always() && github.repository_owner != 'btxchain' && github.ref_name == 'ci-qual-lock-885438ba' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Results of every job
+        continue-on-error: true
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: result-*
+          path: res
+      - name: One table (step summary and RESULT annotation)
+        shell: python3 {0}
+        run: |
+          import glob, json, os, sys
+
+          sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+
+          def load(p):
+              try:
+                  with open(p, encoding="utf-8-sig") as f:
+                      return json.load(f)
+              except Exception:
+                  return None
+
+
+          recs = {}
+          for p in glob.glob("res/*/res/result.json"):
+              r = load(p)
+              if r:
+                  recs[(r["job"], r["state"])] = r
+          NEW = ("threads", "instances")
+          url = "%s/%s/actions/runs/%s" % (os.environ["GITHUB_SERVER_URL"], os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_RUN_ID"])
+          md = ["## Compute qualification registry: 885438ba plus the tests (base) vs the fix", "",
+                "Run: %s" % url, "",
+                "| Job | State | Tested | Build | Runs passed | TSan reports (registry, Health/Healthy, unsymbolized) |", "|---|---|---|---|---|---|"]
+          verdict, short = [], []
+          for job in ("windows", "linux-tsan", "linux-modelnet"):
+              for state in ("base", "fix"):
+                  r = recs.get((job, state))
+                  if not r:
+                      md.append("| %s | %s | - | no result | - | - |" % (job, state))
+                      short.append("%s/%s=no-result" % (job, state))
+                      verdict.append("%s %s: no result" % (job, state))
+                      continue
+                  labs = r["labels"]
+                  if r["build"]["status"] != "ok" or not any(d["runs"] for d in labs.values()):
+                      md.append("| %s | %s | `%s` | %s | no runs | - |" % (job, state, (r.get("tested") or "?")[:12], r["build"]["status"]))
+                      verdict.append("%s %s: build %s, no runs" % (job, state, r["build"]["status"]))
+                      continue
+                  # A label with fewer runs than RUNS asked for is not complete, whatever the passed count says.
+                  short_labs = [k for k, d in labs.items() if d["runs"] < d.get("expected", 0)]
+                  missing = "" if not short_labs else " (incomplete: " + ", ".join(
+                      "%s %d of %d recorded" % (k, labs[k]["runs"], labs[k]["expected"]) for k in short_labs) + ")"
+                  runs = ", ".join("%s %d/%d" % (k, d["passed"], d["runs"]) for k, d in labs.items()) or "-"
+                  ts = ", ".join("%s %d (%d, %d, %d)" % (k, d["tsan_reports"], d["tsan_registry_reports"], d.get("tsan_health_reports", 0),
+                                                        d.get("tsan_unsymbolized_reports", 0)) for k, d in labs.items()) if job == "linux-tsan" else "-"
+                  md.append("| %s | %s | `%s` | %s | %s | %s |" % (job, state, (r.get("tested") or "?")[:12], r["build"]["status"], runs, ts))
+                  short.append("%s/%s: %s" % (job, state, runs))
+                  new_fail = sum(d["runs"] - d["passed"] for k, d in labs.items() if k in NEW)
+                  all_pass = bool(labs) and not short_labs and all(d["passed"] == d["runs"] for d in labs.values())
+                  reg = sum(d["tsan_registry_reports"] for d in labs.values())
+                  hea = sum(d.get("tsan_health_reports", 0) for d in labs.values())
+                  uns = sum(d.get("tsan_unsymbolized_reports", 0) for d in labs.values())
+                  tsan_txt = "; TSan reports in the registry: %d (in Health/Healthy: %d; unsymbolized: %d)" % (reg, hea, uns)
+                  if job in ("windows", "linux-tsan"):
+                      if state == "base":
+                          verdict.append("%s base: the new cases failed in %d of %d runs%s" % (
+                              job, new_fail, sum(d["runs"] for k, d in labs.items() if k in NEW),
+                              tsan_txt if job == "linux-tsan" else "") + missing)
+                      else:
+                          verdict.append("%s fix: %s%s" % (job, "every run passed" if all_pass else "NOT every run passed",
+                                                            tsan_txt if job == "linux-tsan" else "") + missing)
+                  else:
+                      verdict.append("%s %s: %s" % (job, state, "every suite passed" if all_pass else
+                                                    "failing: " + ", ".join(k for k, d in labs.items() if d["passed"] < d["runs"])) + missing)
+          md += ["", "Verdict:", ""] + ["- " + v for v in verdict]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write("\n".join(md) + "\n")
+          print("\n".join(md))
+          msg = " | ".join(verdict or short or ["no results"])
+          print("::notice title=RESULT::%s" % msg.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
