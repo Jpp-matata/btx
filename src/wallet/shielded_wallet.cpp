@@ -1773,6 +1773,18 @@ static void SeedBirthTimeFromChainTip(CWallet& wallet)
     }
 }
 
+//! A gap search sees only the blocks this node has connected. In initial block
+//! download, or with the active tip behind a header the node already has, notes
+//! in the blocks still to come are not seen yet.
+static bool GapSearchMustWait(const CWallet& wallet)
+{
+    if (!wallet.HaveChain()) return false;
+    interfaces::Chain& chain{wallet.chain()};
+    if (chain.isInitialBlockDownload()) return true;
+    const interfaces::ChainTipStaleness stale{chain.getTipStaleness()};
+    return stale.behind_best_header > 0 || stale.is_stale;
+}
+
 ShieldedAddress CShieldedWallet::GenerateNewAddress(uint32_t account)
 {
     AssertLockHeld(cs_shielded);
@@ -7897,9 +7909,15 @@ bool CShieldedWallet::MaybeRehydrateSpendingKeys()
     // incomplete scan, or a note with no derived key, keeps the whole search
     // set. A finished search that finds no note and had issued 0 is recorded
     // so the next unlock does not derive the gap again. The first unlock of a
-    // new encrypted wallet still runs the search.
+    // new encrypted wallet still runs the search. While the node is still
+    // catching up, the search waits: it would miss the notes in the blocks
+    // still to come, drop their keys and record an empty search. Nothing is
+    // derived or recorded then, so the first call after the node has caught
+    // up (an unlock, a rescan) runs it.
     if (m_key_sets.empty() && m_empty_gap_search_done && m_next_spending_index == 0 && m_notes.empty()) {
         LogPrintf("CShieldedWallet::MaybeRehydrateSpendingKeys empty gap search already completed; not deriving keys\n");
+    } else if (m_key_sets.empty() && GapSearchMustWait(m_parent_wallet)) {
+        LogPrintf("CShieldedWallet::MaybeRehydrateSpendingKeys node is still catching up; gap search waits until it has\n");
     } else if (m_key_sets.empty()) {
         std::vector<unsigned char> master_seed = GetMasterSeed();
         ScopedByteVectorCleanse master_seed_cleanse_rederive(master_seed);
