@@ -148,6 +148,8 @@ class WalletOtcOfferTest(BitcoinTestFramework):
             self.log.info(f"  [{'ok' if c.ok else 'FAIL'}] {c.name}: {c.detail}")
         assert_equal(report.ok, True)
         assert_equal(report.tier, "B")
+        # The report names the vault that holds the coins, not the attesting seller key.
+        assert_equal(report.address, btx_otc.bond_address(rpc, bundle["bond"]["descriptor"]))
         assert_greater_than(report.verified_sats + 1, amount_sats)
 
         # === 2b. VERIFY tier-A venue-key pinning ===============================
@@ -203,10 +205,12 @@ class WalletOtcOfferTest(BitcoinTestFramework):
                 "vout": coinbase_vout,
             }]),
         )
-        self.assert_failed_checks(
-            btx_otc.verify_offer(rpc, immature_coinbase, min_conf=1),
-            {"outpoints"},
-        )
+        coinbase_report = btx_otc.verify_offer(rpc, immature_coinbase, min_conf=1)
+        self.assert_failed_checks(coinbase_report, {"outpoints"})
+        # The coinbase pays the vault, so it is refused for its age and not for its address.
+        details = [c.detail for c in coinbase_report.failures() if c.name == "outpoints"]
+        assert_equal(len(details), 1)
+        assert "is an immature coinbase" in details[0], details[0]
 
         # === 3. REJECT fakes ===================================================
         self.log.info("reject: tampered terms (amount inflated after funding)")
