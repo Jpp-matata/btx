@@ -25,6 +25,7 @@ security closeout, or future-upgrade boundary:
 - [0.34 gold standard: ExactReplay, not attestation](design/0.34-ai-native-bitcoin.md)
 - [The Decentralized Frontier AI Lab (essay, 15 Sep 2026)](design/btx-decentralized-frontier-ai-lab.md) — human strategic argument, not a consensus spec; start at [HUMANS.md](../HUMANS.md)
 - [0.34 operator safeguards — hijack/stall runbook](design/0.34-operator-safeguards.md)
+- [Consensus signer node that parked the branch the network kept (operator recovery)](parked-heavier-branch-recovery.md)
 - [0.34 discovery relay — public seeds stop being authority](design/0.34-discovery-relay.md)
 - [MatMul v4 ExactReplay Launch Candidate](matmul-v4-exact-replay-launch-candidate.md)
 - [BTX Security Documentation](security/README.md)
